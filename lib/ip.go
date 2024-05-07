@@ -19,4 +19,15 @@ func FindIP() ([]string, error) {
 		return address, err
 	}
 
+	/* Checks if ICE candidate is of type Server reflexive.
+	if so, its address is added to the address slice
+	*/
+	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
+		if i != nil {
+			if i.Typ == webrtc.ICECandidateTypeSrflx {
+				address = append(address, i.Address)
+			}
+		}
+	})
+
 }
