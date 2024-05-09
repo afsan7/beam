@@ -14,7 +14,9 @@ func FindIP() ([]string, error) {
 	}
 	//Create a new PeerConnection
 	peerConnection, err := webrtc.NewPeerConnection(config)
+
 	var address []string
+
 	if err != nil {
 		return address, err
 	}
@@ -30,4 +32,20 @@ func FindIP() ([]string, error) {
 		}
 	})
 
+	gatherDone := webrtc.GatheringCompletePromise(peerConnection)
+
+	offer, err := peerConnection.CreateOffer(nil)
+	if err != nil {
+		return address, err
+	}
+
+	// Call the STUN server
+	err = peerConnection.SetLocalDescription(offer)
+	if err != nil {
+		return address, err
+	}
+
+	// Wait for receiving all the ICE Candidates
+	<-gatherDone
+	return address, err
 }
