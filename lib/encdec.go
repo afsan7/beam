@@ -43,7 +43,7 @@ func Encode(obj interface{}) (string, error) {
 	return sdp, nil
 }
 
-// Decoder
+// Decoder : Decodes base64 string into SDP Object
 func Decode(enc string, obj interface{}) error {
 	dec, err := base64.StdEncoding.DecodeString(enc)
 
@@ -93,7 +93,7 @@ func ReadSDP() (string, error) {
 func SDPPrompt() (webrtc.SessionDescription, error) {
 	fmt.Println("Paste the remote SDP:")
 
-	//store remote SDP in answer var
+	//store remote SDP in answer variable
 	answer := webrtc.SessionDescription{}
 	for {
 		sdp, err := ReadSDP()
