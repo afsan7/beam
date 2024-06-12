@@ -12,6 +12,7 @@ type Session struct {
 	dataChannel *webrtc.DataChannel
 	controlDone chan struct{}
 
+	// Maximum buffer capacity for each data channel.
 	bufferThreshold uint64
 
 	done       chan struct{}
@@ -27,4 +28,16 @@ type Session struct {
 
 	//start time of the transaction
 	globalStartTime int64
+}
+
+// NewSession creates and returns a new Session object with default values.
+func NewSession(numberOfFiles int) *Session {
+	return &Session{
+		controlDone:     make(chan struct{}, 1),
+		done:            make(chan struct{}),
+		stop:            make(chan struct{}, 1),
+		bufferThreshold: 512 * 1024, // 512KiB
+		channels:        make([]*lib.Document, numberOfFiles),
+		consent:         make(chan bool),
+	}
 }
