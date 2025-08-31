@@ -38,6 +38,9 @@ func NewSession(numberOfFiles int) *Session {
 		stop:            make(chan struct{}, 1),
 		bufferThreshold: 512 * 1024, // 512KiB
 		channels:        make([]*lib.Document, numberOfFiles),
+		channelsCount:   0,
+		channelsDone:    0,
 		consent:         make(chan bool),
+		consentDone:     false,
 	}
 }
