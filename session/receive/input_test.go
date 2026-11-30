@@ -1,6 +1,7 @@
 package receive
 
 import (
+	"io"
 	"strings"
 	"testing"
 
@@ -26,15 +27,15 @@ func TestSessionSharesBufferedInputAcrossSDPAndConsent(t *testing.T) {
 		t.Fatalf("offer = %#v, want %#v", gotOffer, wantOffer)
 	}
 
-	accepted, err := promptConsent(session.input, 1)
+	accepted, err := promptConsent(io.Discard, session.input, 1)
 	if err != nil || !accepted {
 		t.Fatalf("first consent = %t, %v; want accepted", accepted, err)
 	}
-	accepted, err = promptConsent(session.input, 1)
+	accepted, err = promptConsent(io.Discard, session.input, 1)
 	if err != nil || accepted {
 		t.Fatalf("second consent = %t, %v; want rejected", accepted, err)
 	}
-	accepted, err = promptConsent(session.input, 1)
+	accepted, err = promptConsent(io.Discard, session.input, 1)
 	if err != nil || accepted {
 		t.Fatalf("EOF consent = %t, %v; want clean rejection", accepted, err)
 	}

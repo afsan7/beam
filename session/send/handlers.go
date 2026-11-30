@@ -18,7 +18,7 @@ import (
 func (s *Session) handleState() {
 	s.PeerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		if state != webrtc.ICEConnectionStateClosed {
-			fmt.Printf("\nIce Connection State has changed %s\n", state.String())
+			fmt.Fprintf(s.out(), "\nIce Connection State has changed %s\n", state.String())
 		}
 		if state == webrtc.ICEConnectionStateFailed {
 			s.close()
@@ -110,7 +110,7 @@ func (s *Session) allBuffersDrained() bool {
 // stream each file after its receiver-ready message -> shut down cleanly.
 func (s *Session) handleOpen() func() {
 	return func() {
-		fmt.Println("Control channel opened")
+		fmt.Fprintln(s.out(), "Control channel opened")
 
 		if err := s.dataChannel.SendText(fmt.Sprintf("%d", len(s.channels))); err != nil {
 			log.Printf("sending file count: %v", err)
@@ -118,7 +118,7 @@ func (s *Session) handleOpen() func() {
 			return
 		}
 
-		fmt.Println("Waiting for receiver to accept the transfer...")
+		fmt.Fprintln(s.out(), "Waiting for receiver to accept the transfer...")
 
 		var accepted bool
 		select {
@@ -127,12 +127,12 @@ func (s *Session) handleOpen() func() {
 			return
 		}
 		if !accepted {
-			fmt.Println("Receiver denied the transfer.")
+			fmt.Fprintln(s.out(), "Receiver denied the transfer.")
 			s.close()
 			return
 		}
 
-		progress := mpb.New(mpb.WithRefreshRate(100 * time.Millisecond))
+		progress := mpb.New(mpb.WithOutput(s.out()), mpb.WithRefreshRate(100*time.Millisecond))
 
 		s.mu.Lock()
 		s.globalStartTime = lib.Start()
@@ -398,10 +398,10 @@ func (s *Session) close() {
 					total += doc.Size
 				}
 			}
-			lib.FinalStat(total, start)
+			lib.FinalStat(s.out(), total, start)
 		}
 
-		fmt.Println("Connection Closed!")
+		fmt.Fprintln(s.out(), "Connection Closed!")
 		close(s.done)
 	})
 }
