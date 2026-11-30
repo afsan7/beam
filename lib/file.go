@@ -15,7 +15,7 @@ type Document struct {
 	MetaDataDone bool
 	File         *os.File
 	Packet       []byte
-	datachannel  *webrtc.DataChannel
+	DC           *webrtc.DataChannel
 	DCdone       chan struct{}
 	DCclose      chan struct{}
 	StartTime    int64

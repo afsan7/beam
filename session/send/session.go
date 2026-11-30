@@ -1,46 +1,86 @@
 package send
 
 import (
+	"bufio"
+	"io"
+	"os"
+	"sync"
+
 	"github.com/afsan7/beam/lib"
 	"github.com/pion/webrtc/v3"
 )
 
-// Struct to manage Datachannels and PeerConnection
+// Session owns the sender-side WebRTC connection and per-file transfer state.
 type Session struct {
 	PeerConnection *webrtc.PeerConnection
+	input          *bufio.Reader
 
 	dataChannel *webrtc.DataChannel
-	controlDone chan struct{}
+	gatherDone  <-chan struct{}
+	done        chan struct{}
 
-	// Maximum buffer capacity for each data channel.
+	// Maximum buffer capacity for each data channel before back-pressure kicks in.
 	bufferThreshold uint64
 
-	done       chan struct{}
-	gatherDone <-chan struct{}
-	stop       chan struct{}
+	mu        sync.Mutex
+	closeOnce sync.Once
+	closing   bool
 
 	channels      []*lib.Document
-	channelsCount int32
-	channelsDone  int32
+	metadataSent  []chan struct{}
+	ready         []chan struct{}
+	readyReceived []bool
 
-	consent     chan bool
-	consentDone bool
+	consent         chan bool
+	consentDone     bool
+	consentAccepted bool
 
-	//start time of the transaction
-	globalStartTime int64
+	// beforeReadyWait is a test seam for synchronizing local transfer tests.
+	beforeMetadataWait func(int)
+	beforeReadyWait    func(int)
+
+	transferComplete bool
+	globalStartTime  int64
 }
 
-// NewSession creates and returns a new Session object with default values.
-func NewSession(numberOfFiles int) *Session {
+// NewSession creates a sender session with one slot per file. An optional input
+// reader can be supplied for signaling; the session buffers and retains it for
+// every prompt. The default is standard input.
+func NewSession(numberOfFiles int, input ...io.Reader) *Session {
+	var source io.Reader = os.Stdin
+	if len(input) > 0 && input[0] != nil {
+		source = input[0]
+	}
+	reader, ok := source.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(source)
+	}
 	return &Session{
-		controlDone:     make(chan struct{}, 1),
+		input:           reader,
 		done:            make(chan struct{}),
-		stop:            make(chan struct{}, 1),
 		bufferThreshold: 512 * 1024, // 512KiB
 		channels:        make([]*lib.Document, numberOfFiles),
-		channelsCount:   0,
-		channelsDone:    0,
-		consent:         make(chan bool),
-		consentDone:     false,
+		metadataSent:    make([]chan struct{}, numberOfFiles),
+		ready:           make([]chan struct{}, numberOfFiles),
+		readyReceived:   make([]bool, numberOfFiles),
+		consent:         make(chan bool, 1),
+	}
+}
+
+func (s *Session) ensureFileSignalsLocked(index int) {
+	for len(s.metadataSent) <= index {
+		s.metadataSent = append(s.metadataSent, nil)
+	}
+	for len(s.ready) <= index {
+		s.ready = append(s.ready, nil)
+	}
+	for len(s.readyReceived) <= index {
+		s.readyReceived = append(s.readyReceived, false)
+	}
+	if s.metadataSent[index] == nil {
+		s.metadataSent[index] = make(chan struct{})
+	}
+	if s.ready[index] == nil {
+		s.ready[index] = make(chan struct{})
 	}
 }

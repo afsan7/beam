@@ -1,0 +1,9 @@
+# Build artifacts
+/beam
+/dist/
+
+# Default receive directory
+/downloads/
+
+# OS files
+.DS_Store
