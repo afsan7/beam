@@ -6,105 +6,141 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/pion/webrtc/v3"
 )
 
-// Compresses, encodes the SDP object into base64 and returns the string
+// SDP size limits keep pasted signaling data from consuming unbounded memory.
+// They apply to the base64 text and the JSON after decompression, respectively.
+const (
+	MaxEncodedSDPSize = 1 << 20
+	MaxDecodedSDPSize = 4 << 20
+)
+
+// Encode serializes obj as JSON, compresses it with gzip, and base64 encodes it.
+// The format is kept compatible with existing Beam signaling data.
 func Encode(obj interface{}) (string, error) {
-
-	serialize, err := json.Marshal(obj)
+	serialized, err := json.Marshal(obj)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("marshal SDP JSON: %w", err)
+	}
+	if len(serialized) > MaxDecodedSDPSize {
+		return "", fmt.Errorf("SDP JSON exceeds %d-byte limit", MaxDecodedSDPSize)
 	}
 
-	// Variable to store gzip compressed data
-	var compData bytes.Buffer
-	//gzip writer with best compression
-	gz, err := gzip.NewWriterLevel(&compData, gzip.BestCompression)
-
+	var compressed bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("create gzip writer: %w", err)
+	}
+	if _, err := writer.Write(serialized); err != nil {
+		_ = writer.Close()
+		return "", fmt.Errorf("compress SDP JSON: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("finish compressed SDP JSON: %w", err)
 	}
 
-	if _, err := gz.Write(serialize); err != nil {
-		panic(err)
+	encoded := base64.StdEncoding.EncodeToString(compressed.Bytes())
+	if len(encoded) > MaxEncodedSDPSize {
+		return "", fmt.Errorf("encoded SDP exceeds %d-byte limit", MaxEncodedSDPSize)
 	}
-
-	if err := gz.Close(); err != nil {
-		panic(err)
-	}
-
-	sdp := base64.StdEncoding.EncodeToString(compData.Bytes())
-	return sdp, nil
+	return encoded, nil
 }
 
-// Decoder : Decodes base64 string into SDP Object
-func Decode(enc string, obj interface{}) error {
-	dec, err := base64.StdEncoding.DecodeString(enc)
+// Decode decodes the base64(gzip(JSON)) SDP representation into obj.
+func Decode(encoded string, obj interface{}) error {
+	if len(encoded) > MaxEncodedSDPSize {
+		return fmt.Errorf("encoded SDP exceeds %d-byte limit", MaxEncodedSDPSize)
+	}
 
+	compressed, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return err
+		return fmt.Errorf("decode SDP base64: %w", err)
 	}
 
-	br := bytes.NewReader(dec)
-	gz, err := gzip.NewReader(br)
-
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("open compressed SDP: %w", err)
 	}
-	data, err := io.ReadAll(gz)
-	if err != nil {
-		panic(err)
+	data, readErr := io.ReadAll(io.LimitReader(reader, MaxDecodedSDPSize+1))
+	closeErr := reader.Close()
+	if readErr != nil {
+		return fmt.Errorf("decompress SDP JSON: %w", readErr)
 	}
-	if err := gz.Close(); err != nil {
-		panic(err)
+	if closeErr != nil {
+		return fmt.Errorf("close compressed SDP: %w", closeErr)
 	}
-
-	return json.Unmarshal(data, obj)
-
+	if len(data) > MaxDecodedSDPSize {
+		return fmt.Errorf("decompressed SDP exceeds %d-byte limit", MaxDecodedSDPSize)
+	}
+	if err := json.Unmarshal(data, obj); err != nil {
+		return fmt.Errorf("decode SDP JSON: %w", err)
+	}
+	return nil
 }
 
-func ReadSDP() (string, error) {
-	reader := bufio.NewReader(os.Stdin)
-	var in string
+// ReadSDP reads the next non-empty SDP line from reader. The caller should reuse
+// the same buffered reader for subsequent prompts so prefetched input is retained.
+// A final non-empty line without a newline is accepted; empty EOF returns io.EOF.
+func ReadSDP(reader *bufio.Reader) (string, error) {
+	if reader == nil {
+		return "", errors.New("SDP input reader is nil")
+	}
 
 	for {
-		var err error
-		in, err = reader.ReadString("\n")
-		if err != io.EOF && err != nil {
-			return "", err
+		line := make([]byte, 0, 256)
+		observedEOF := false
+		for {
+			b, err := reader.ReadByte()
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					return "", fmt.Errorf("read SDP input: %w", err)
+				}
+				if len(line) == 0 {
+					return "", io.EOF
+				}
+				observedEOF = true
+				break
+			}
+			if b == '\n' {
+				break
+			}
+			line = append(line, b)
+			if len(line) > MaxEncodedSDPSize {
+				return "", fmt.Errorf("SDP input line exceeds %d-byte limit", MaxEncodedSDPSize)
+			}
 		}
-		in = strings.TrimSpace(in)
-		if len(in) > 0 {
-			break
+
+		input := strings.TrimSpace(string(line))
+		if input != "" {
+			fmt.Println("")
+			return input, nil
+		}
+		if observedEOF {
+			return "", io.EOF
 		}
 	}
-
-	fmt.Println("")
-	return in, nil
-
 }
 
-func SDPPrompt() (webrtc.SessionDescription, error) {
+// SDPPrompt reads and decodes SDP from reader, retrying ordinary malformed SDP
+// lines. Input errors, including EOF, are returned to the session caller.
+func SDPPrompt(reader *bufio.Reader) (webrtc.SessionDescription, error) {
 	fmt.Println("Paste the remote SDP:")
 
-	//store remote SDP in answer variable
 	answer := webrtc.SessionDescription{}
 	for {
-		sdp, err := ReadSDP()
+		encoded, err := ReadSDP(reader)
 		if err != nil {
 			return answer, err
 		}
-		if err := Decode(sdp, &answer); err == nil {
-			break
+		if err := Decode(encoded, &answer); err == nil {
+			return answer, nil
 		}
 		fmt.Println("Invalid SDP, Enter again")
 	}
-
-	return answer, nil
 }
