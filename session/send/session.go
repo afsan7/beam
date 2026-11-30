@@ -13,7 +13,15 @@ import (
 // Session owns the sender-side WebRTC connection and per-file transfer state.
 type Session struct {
 	PeerConnection *webrtc.PeerConnection
-	input          *bufio.Reader
+
+	// Output receives human-readable status, the encoded SDP, and progress.
+	// Nil means standard output.
+	Output io.Writer
+	// NewPeerConnection overrides peer connection construction, for example to
+	// use a loopback-only setting engine in tests. Nil uses pion defaults.
+	NewPeerConnection func(webrtc.Configuration) (*webrtc.PeerConnection, error)
+
+	input *bufio.Reader
 
 	dataChannel *webrtc.DataChannel
 	gatherDone  <-chan struct{}
@@ -83,4 +91,11 @@ func (s *Session) ensureFileSignalsLocked(index int) {
 	if s.ready[index] == nil {
 		s.ready[index] = make(chan struct{})
 	}
+}
+
+func (s *Session) out() io.Writer {
+	if s.Output != nil {
+		return s.Output
+	}
+	return os.Stdout
 }

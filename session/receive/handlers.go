@@ -13,7 +13,7 @@ import (
 func (s *Session) handleState() {
 	s.PeerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		if state != webrtc.ICEConnectionStateClosed {
-			fmt.Printf("\nIce Connection State has changed %s\n", state.String())
+			fmt.Fprintf(s.out(), "\nIce Connection State has changed %s\n", state.String())
 		}
 
 		if state == webrtc.ICEConnectionStateFailed {
@@ -92,7 +92,7 @@ func (s *Session) handleControlMessage() func(webrtc.DataChannelMessage) {
 		s.expectedFiles = count
 		s.mu.Unlock()
 
-		accepted, err := promptConsent(s.input, count)
+		accepted, err := promptConsent(s.out(), s.input, count)
 		if err != nil {
 			log.Printf("reading transfer consent: %v", err)
 			s.close()

@@ -51,9 +51,9 @@ func (s *Session) SetupConnection(paths []string) error {
 		return fmt.Errorf("encoding SDP offer: %w", err)
 	}
 
-	fmt.Println("Send this SDP offer to the receiver:")
-	fmt.Println(encoded)
-	fmt.Println()
+	fmt.Fprintln(s.out(), "Send this SDP offer to the receiver:")
+	fmt.Fprintln(s.out(), encoded)
+	fmt.Fprintln(s.out())
 
 	answer, err := lib.SDPPrompt(s.input)
 	if err != nil {
@@ -79,7 +79,11 @@ func (s *Session) createConnection() error {
 		},
 	}
 
-	peerConnection, err := webrtc.NewPeerConnection(config)
+	newPeerConnection := webrtc.NewPeerConnection
+	if s.NewPeerConnection != nil {
+		newPeerConnection = s.NewPeerConnection
+	}
+	peerConnection, err := newPeerConnection(config)
 	if err != nil {
 		return err
 	}

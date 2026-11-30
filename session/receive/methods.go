@@ -53,9 +53,9 @@ func (s *Session) SetupConnection() error {
 		return fmt.Errorf("encoding SDP answer: %w", err)
 	}
 
-	fmt.Println("Send this SDP answer back to the sender:")
-	fmt.Println(encoded)
-	fmt.Println()
+	fmt.Fprintln(s.out(), "Send this SDP answer back to the sender:")
+	fmt.Fprintln(s.out(), encoded)
+	fmt.Fprintln(s.out())
 
 	<-s.done
 	return nil
@@ -70,7 +70,11 @@ func (s *Session) createConnection() error {
 		},
 	}
 
-	pc, err := webrtc.NewPeerConnection(config)
+	newPeerConnection := webrtc.NewPeerConnection
+	if s.NewPeerConnection != nil {
+		newPeerConnection = s.NewPeerConnection
+	}
+	pc, err := newPeerConnection(config)
 	if err != nil {
 		return err
 	}
@@ -117,8 +121,8 @@ func channelIndex(label string) (int, error) {
 	return index, nil
 }
 
-func promptConsent(reader *bufio.Reader, count int) (bool, error) {
-	fmt.Printf("%d file(s) incoming. Accept transfer? [y/N]: ", count)
+func promptConsent(out io.Writer, reader *bufio.Reader, count int) (bool, error) {
+	fmt.Fprintf(out, "%d file(s) incoming. Accept transfer? [y/N]: ", count)
 
 	line, err := reader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -361,7 +365,7 @@ func (s *Session) close() {
 		}
 
 		if accepted && start != 0 {
-			lib.FinalStat(total, start)
+			lib.FinalStat(s.out(), total, start)
 		}
 
 		close(s.done)
