@@ -417,13 +417,18 @@ func (r *senderRun) recordAck(id int) error {
 func (r *senderRun) sendSegment(l *lane, j job, buf []byte) error {
 	e := r.plan.Manifest.Entries[j.id]
 	path := r.plan.Paths[j.id]
-	f, err := os.Open(path)
+	f, err := openSource(path)
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
 	defer f.Close()
 	if err := checkUnchanged(f, e); err != nil {
 		return err
+	}
+	if j.id < len(r.plan.infos) {
+		if info, err := f.Stat(); err != nil || !os.SameFile(info, r.plan.infos[j.id]) {
+			return fmt.Errorf("%w: %s was replaced after the transfer started", errSourceChanged, path)
+		}
 	}
 
 	if err := sendMessage(l.dc, protocol.Message{T: protocol.TypeBegin, ID: j.id, Offset: j.offset}); err != nil {

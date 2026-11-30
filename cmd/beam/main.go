@@ -75,6 +75,8 @@ func (e *env) run(ctx context.Context, args []string) int {
 	if err == nil {
 		return exitOK
 	}
+	// Messages can contain local file names; never let one drive the terminal.
+	msg := protocol.SanitizeText(err.Error())
 	var uerr usageError
 	switch {
 	case errors.Is(err, flag.ErrHelp):
@@ -82,16 +84,16 @@ func (e *env) run(ctx context.Context, args []string) int {
 	case errors.Is(err, errUsageShown):
 		return exitUsage
 	case errors.As(err, &uerr):
-		fmt.Fprintf(e.stderr, "beam: %v\nRun 'beam help' for usage.\n", err)
+		fmt.Fprintf(e.stderr, "beam: %s\nRun 'beam help' for usage.\n", msg)
 		return exitUsage
 	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
 		fmt.Fprintln(e.stderr, "beam: interrupted")
 		return exitInterrupted
 	case errors.Is(err, transfer.ErrRejected):
-		fmt.Fprintf(e.stderr, "beam: %v\n", err)
+		fmt.Fprintf(e.stderr, "beam: %s\n", msg)
 		return exitDeclined
 	default:
-		fmt.Fprintf(e.stderr, "beam: %v\n", err)
+		fmt.Fprintf(e.stderr, "beam: %s\n", msg)
 		return exitFailure
 	}
 }
@@ -199,21 +201,31 @@ func (e *env) send(ctx context.Context, args []string) error {
 	c.register(fs)
 	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("parallel connections to use (1-%d)", protocol.MaxLanes))
 	fs.Usage = func() {
-		printCommandUsage(fs, "send [flags] <file>...", "Send files. Prints an offer for the receiver, then waits for its reply.")
+		printCommandUsage(fs, "send [flags] <file or folder>...", "Send files and folders. Prints an offer for the receiver, then waits for its reply.\nSymbolic links and special files inside folders are skipped.")
 	}
 	paths, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(paths) == 0 {
-		return usagef("send: no files given")
+		return usagef("send: no files or folders given")
 	}
 	if *lanes < 1 || *lanes > protocol.MaxLanes {
 		return usagef("send: --parallel must be between 1 and %d", protocol.MaxLanes)
 	}
-	plan, err := transfer.PlanFiles(paths)
+	plan, err := transfer.PlanPaths(paths)
 	if err != nil {
 		return usagef("send: %v", err)
+	}
+	if len(plan.Skipped) > 0 && !c.quiet {
+		fmt.Fprintf(e.stderr, "Skipping %s:\n", ui.Plural(len(plan.Skipped), "item"))
+		for i, s := range plan.Skipped {
+			if i == maxListed {
+				fmt.Fprintf(e.stderr, "  … and %d more\n", len(plan.Skipped)-i)
+				break
+			}
+			fmt.Fprintf(e.stderr, "  %s\n", s)
+		}
 	}
 
 	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
@@ -276,17 +288,18 @@ const maxListed = 10
 
 func askConsent(ctx context.Context, w io.Writer, in *lineinput.Reader, m protocol.Manifest) (bool, error) {
 	fmt.Fprintf(w, "\nIncoming: %s\n", ui.Summary(m))
-	shown := 0
-	for _, e := range m.Entries {
-		if e.Dir {
-			continue
-		}
-		if shown == maxListed {
-			fmt.Fprintf(w, "  … and %s more\n", ui.Plural(m.Files()-shown, "file"))
+	items := ui.Items(m)
+	for i, it := range items {
+		if i == maxListed {
+			fmt.Fprintf(w, "  … and %d more\n", len(items)-i)
 			break
 		}
-		fmt.Fprintf(w, "  %-40s %10s\n", protocol.SanitizeText(e.Path), ui.FormatBytes(e.Size))
-		shown++
+		name, detail := protocol.SanitizeText(it.Name), ui.FormatBytes(it.Bytes)
+		if it.Dir {
+			name += "/"
+			detail = ui.Plural(it.Files, "file") + ", " + detail
+		}
+		fmt.Fprintf(w, "  %-32s %20s\n", name, detail)
 	}
 	// An explicit answer is required: an empty line is usually a stray Enter
 	// left over from pasting the offer, not a decision.
@@ -338,7 +351,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `beam sends files directly between two computers.
 
 Usage:
-  beam send [flags] <file>...    send files
+  beam send [flags] <path>...    send files and folders
   beam receive [flags]           receive files into the current directory
   beam version                   print the version
   beam help                      show this help

@@ -10,9 +10,11 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/afsan7/beam/internal/protocol"
 )
@@ -107,8 +109,9 @@ func (s *Store) Close() error {
 	return root.Close()
 }
 
-// Create stages a new file for entry e.
-func (s *Store) Create(e protocol.Entry) (*Partial, error) {
+// Create stages a new file for entry e, to be published at dest (a
+// slash-separated path relative to the output directory).
+func (s *Store) Create(e protocol.Entry, dest string) (*Partial, error) {
 	for range 8 {
 		var b [8]byte
 		_, _ = rand.Read(b[:])
@@ -127,7 +130,7 @@ func (s *Store) Create(e protocol.Entry) (*Partial, error) {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
 		}
-		p := &Partial{store: s, entry: e, name: name, f: f}
+		p := &Partial{store: s, entry: e, dest: dest, name: name, f: f}
 		s.open[p] = struct{}{}
 		s.mu.Unlock()
 		return p, nil
@@ -135,13 +138,28 @@ func (s *Store) Create(e protocol.Entry) (*Partial, error) {
 	return nil, fmt.Errorf("%w: could not choose a unique staging file name", errWrite)
 }
 
-// Mkdir creates directory entry e (and its parents), merging with any
-// existing directory of the same name.
-func (s *Store) Mkdir(e protocol.Entry) error {
-	if err := s.root.MkdirAll(localPath(e.Path), dirPerm(e.Mode)); err != nil {
-		return fmt.Errorf("%w: creating directory: %v", errWrite, err)
+// Mkdir creates the directory dir (and its parents) inside a folder that
+// ReserveDir created, so it never merges into anything that existed before.
+func (s *Store) Mkdir(dir string, mode uint32) error {
+	if err := s.root.MkdirAll(localPath(dir), dirPerm(mode)); err != nil {
+		return fmt.Errorf("%w: creating folder: %v", errWrite, err)
 	}
 	return nil
+}
+
+// ReserveDir creates the top-level folder name for an incoming folder. It
+// reports false, without error, if anything by that name already exists; the
+// caller then tries another name. Creating it is atomic, so two transfers
+// can never share a folder.
+func (s *Store) ReserveDir(name string, mode uint32) (bool, error) {
+	err := s.root.Mkdir(localPath(name), dirPerm(mode))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrExist):
+		return false, nil
+	}
+	return false, fmt.Errorf("%w: creating folder: %v", errWrite, err)
 }
 
 func (s *Store) forget(p *Partial) {
@@ -199,10 +217,43 @@ func numbered(rel string, i int) string {
 	}
 	dir, name := path.Split(rel)
 	ext := path.Ext(name)
-	if ext == name { // dotfile such as ".env"
-		ext = ""
+	if ext == name || len(ext) > protocol.MaxComponentLen/2 {
+		ext = "" // a dotfile such as ".env", or an extension too long to keep
 	}
-	return fmt.Sprintf("%s%s-%d%s", dir, strings.TrimSuffix(name, ext), i, ext)
+	return dir + withSuffix(strings.TrimSuffix(name, ext), fmt.Sprintf("-%d%s", i, ext))
+}
+
+// withSuffix returns name+suffix, shortening name at a character boundary so
+// the result fits in one path component.
+func withSuffix(name, suffix string) string {
+	for len(name) > 0 && len(name)+len(suffix) > protocol.MaxComponentLen {
+		_, size := utf8.DecodeLastRuneInString(name)
+		name = name[:len(name)-size]
+	}
+	return name + suffix
+}
+
+// RemoveEmptyFolders removes every empty folder in the trees under the given
+// top-level folders, deepest first, leaving any folder that holds a file.
+func (s *Store) RemoveEmptyFolders(tops []string) {
+	s.mu.Lock()
+	root := s.root
+	s.mu.Unlock()
+	if root == nil {
+		return
+	}
+	for _, top := range tops {
+		var dirs []string
+		_ = fs.WalkDir(root.FS(), filepath.ToSlash(localPath(top)), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				dirs = append(dirs, p)
+			}
+			return nil
+		})
+		for i := len(dirs) - 1; i >= 0; i-- {
+			_ = root.Remove(filepath.FromSlash(dirs[i])) // fails if not empty
+		}
+	}
 }
 
 func filePerm(mode uint32) os.FileMode { return os.FileMode(mode)&0o755 | 0o600 }
@@ -213,6 +264,7 @@ func dirPerm(mode uint32) os.FileMode  { return os.FileMode(mode)&0o755 | 0o700 
 type Partial struct {
 	store *Store
 	entry protocol.Entry
+	dest  string // where to publish, relative to the output root
 	name  string
 	f     *os.File
 
@@ -323,7 +375,7 @@ func (p *Partial) Commit() (string, error) {
 		mtime := time.Unix(0, p.entry.MTime)
 		_ = root.Chtimes(p.name, time.Now(), mtime) // best effort
 	}
-	dest, err := p.store.publish(p.name, p.entry.Path)
+	dest, err := p.store.publish(p.name, p.dest)
 	if err != nil {
 		_ = root.Remove(p.name)
 		return "", err

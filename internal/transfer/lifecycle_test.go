@@ -42,7 +42,7 @@ func TestLateReply(t *testing.T) {
 		t.Skip("waits 35s")
 	}
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("late")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("late")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func (r *slowFileDone) FileDone(e protocol.Entry, dest string) {
 // overtaking the receiver's own record that the last file is complete.
 func TestSlowReporterDoesNotBreakCompletion(t *testing.T) {
 	src := t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("1"), "b": []byte("2")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("1"), "b": []byte("2")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestSlowReporterDoesNotBreakCompletion(t *testing.T) {
 func TestDeclineCreatesNothing(t *testing.T) {
 	src := t.TempDir()
 	out := filepath.Join(t.TempDir(), "not-yet")
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestDeclineCreatesNothing(t *testing.T) {
 
 func TestForeignStagingEntryIsLeftAlone(t *testing.T) {
 	src := t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestStoreCreateAfterClose(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(protocol.Entry{Path: "a"}); !errors.Is(err, errWrite) {
+	if _, err := s.Create(protocol.Entry{Path: "a"}, "a"); !errors.Is(err, errWrite) {
 		t.Fatalf("Create after Close: %v", err)
 	}
 	assertOutput(t, out)
@@ -199,7 +199,7 @@ func TestUnansweredExtraConnections(t *testing.T) {
 	for i := range 8 {
 		contents[fmt.Sprintf("f%02d", i)] = randomBytes(1<<20, uint64(i))
 	}
-	plan, err := PlanFiles(writeFiles(t, src, contents))
+	plan, err := PlanPaths(writeFiles(t, src, contents))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestUnansweredExtraConnections(t *testing.T) {
 // connections.
 func TestExtraConnectionsCarryData(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"big": randomBytes(6*protocol.SegmentSize, 7)}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"big": randomBytes(6*protocol.SegmentSize, 7)}))
 	if err != nil {
 		t.Fatal(err)
 	}
