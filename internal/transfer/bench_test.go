@@ -23,7 +23,7 @@ func BenchmarkTransfer(b *testing.B) {
 			for i := range tc.count {
 				contents[fmt.Sprintf("f%04d", i)] = randomBytes(tc.size, uint64(i))
 			}
-			plan, err := PlanFiles(writeFiles(b, b.TempDir(), contents))
+			plan, err := PlanPaths(writeFiles(b, b.TempDir(), contents))
 			if err != nil {
 				b.Fatal(err)
 			}

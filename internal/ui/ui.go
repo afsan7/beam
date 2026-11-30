@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +77,40 @@ func Plural(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
+// Item is one top-level file or folder of a manifest.
+type Item struct {
+	Name  string
+	Dir   bool
+	Files int   // files inside a folder
+	Bytes int64 // total size
+}
+
+// Items lists a manifest's top-level files and folders in manifest order,
+// with folder totals, so a prompt can describe a large tree in a few lines.
+func Items(m protocol.Manifest) []Item {
+	var items []Item
+	index := map[string]int{}
+	for _, e := range m.Entries {
+		top, _, nested := strings.Cut(e.Path, "/")
+		i, ok := index[top]
+		if !ok {
+			i = len(items)
+			index[top] = i
+			items = append(items, Item{Name: top, Dir: nested || e.Dir})
+		}
+		if nested {
+			items[i].Dir = true
+		}
+		if !e.Dir {
+			if nested {
+				items[i].Files++
+			}
+			items[i].Bytes += e.Size
+		}
+	}
+	return items
+}
+
 // Summary describes a manifest, such as "3 files, 1.5 MiB".
 func Summary(m protocol.Manifest) string {
 	return fmt.Sprintf("%s, %s", Plural(m.Files(), "file"), FormatBytes(m.Total))
@@ -90,6 +126,7 @@ func rate(bytes int64, d time.Duration) string {
 type quietReporter struct{}
 
 func (quietReporter) Status(string)                   {}
+func (quietReporter) Notice(string)                   {}
 func (quietReporter) Start(protocol.Manifest)         {}
 func (quietReporter) FileStart(protocol.Entry)        {}
 func (quietReporter) Progress(int64)                  {}
@@ -108,7 +145,12 @@ type textReporter struct {
 	p    *mpb.Progress
 	bar  *mpb.Bar
 	last string
+	// quietFiles suppresses a line per file for large transfers.
+	quietFiles bool
 }
+
+// perFileLimit is the largest transfer that gets a line per file.
+const perFileLimit = 20
 
 func (r *textReporter) println(line string) {
 	if r.p != nil {
@@ -116,6 +158,12 @@ func (r *textReporter) println(line string) {
 		return
 	}
 	fmt.Fprintln(r.w, line)
+}
+
+func (r *textReporter) Notice(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.println(msg)
 }
 
 func (r *textReporter) Status(msg string) {
@@ -136,6 +184,7 @@ func (r *textReporter) Start(m protocol.Manifest) {
 		verb = "Sending"
 	}
 	r.println(fmt.Sprintf("%s %s", verb, Summary(m)))
+	r.quietFiles = m.Files() > perFileLimit
 	if !r.live || m.Total == 0 {
 		return
 	}
@@ -170,9 +219,14 @@ func (r *textReporter) FileDone(e protocol.Entry, dest string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
+	case r.quietFiles && path.Base(dest) != path.Base(e.Path):
+		// Still say when a file was saved under another name (a renamed
+		// folder alone is announced once, when the transfer starts).
+		r.println(fmt.Sprintf("  %s saved as %s", protocol.SanitizeText(e.Path), protocol.SanitizeText(dest)))
+	case r.quietFiles:
 	case r.sending:
 		r.println(fmt.Sprintf("  ✓ %s (%s)", protocol.SanitizeText(e.Path), FormatBytes(e.Size)))
-	case dest != e.Path:
+	case path.Base(dest) != path.Base(e.Path):
 		r.println(fmt.Sprintf("  ✓ %s (%s, saved as %s)", protocol.SanitizeText(e.Path), FormatBytes(e.Size), protocol.SanitizeText(dest)))
 	default:
 		r.println(fmt.Sprintf("  ✓ %s (%s)", protocol.SanitizeText(dest), FormatBytes(e.Size)))
@@ -232,6 +286,12 @@ type event struct {
 
 func (r *jsonReporter) emit(e event) {
 	_ = r.enc.Encode(e)
+}
+
+func (r *jsonReporter) Notice(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.emit(event{Event: "notice", Message: msg})
 }
 
 func (r *jsonReporter) Status(msg string) {

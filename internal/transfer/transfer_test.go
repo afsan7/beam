@@ -66,6 +66,7 @@ type countingReporter struct {
 func newCountingReporter() *countingReporter { return &countingReporter{first: make(chan struct{})} }
 
 func (r *countingReporter) Status(string)            {}
+func (r *countingReporter) Notice(string)            {}
 func (r *countingReporter) Start(protocol.Manifest)  {}
 func (r *countingReporter) FileStart(protocol.Entry) {}
 func (r *countingReporter) Progress(n int64) {
@@ -182,7 +183,7 @@ func TestRoundTrip(t *testing.T) {
 			if err := os.Chtimes(paths[2], mtime, mtime); err != nil {
 				t.Fatal(err)
 			}
-			plan, err := PlanFiles(paths)
+			plan, err := PlanPaths(paths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -228,7 +229,7 @@ func TestManyFiles(t *testing.T) {
 	for i := range 1000 {
 		contents[fmt.Sprintf("f%04d", i)] = randomBytes(i%5000, uint64(i))
 	}
-	plan, err := PlanFiles(writeFiles(t, src, contents))
+	plan, err := PlanPaths(writeFiles(t, src, contents))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +250,7 @@ func TestNoClobber(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	plan, err := PlanFiles(paths)
+	plan, err := PlanPaths(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +271,7 @@ func TestNoClobber(t *testing.T) {
 
 func TestReject(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +291,7 @@ func TestReject(t *testing.T) {
 
 func TestSenderCancelMidTransfer(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"big": randomBytes(64<<20, 9)}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"big": randomBytes(64<<20, 9)}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +315,7 @@ func TestSenderCancelMidTransfer(t *testing.T) {
 
 func TestReceiverCancelDuringConsent(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +339,7 @@ func TestReceiverCancelDuringConsent(t *testing.T) {
 func TestSourceChangedBeforeSend(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
 	paths := writeFiles(t, src, map[string][]byte{"a": []byte("original")})
-	plan, err := PlanFiles(paths)
+	plan, err := PlanPaths(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +362,7 @@ func TestReceiverWriteFailure(t *testing.T) {
 		t.Skip("relies on Unix permissions for a non-root user")
 	}
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{"a": []byte("x")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +380,7 @@ func TestReceiverWriteFailure(t *testing.T) {
 	}
 }
 
-func TestPlanFilesRejectsDuplicatesAndDirectories(t *testing.T) {
+func TestPlanPathsRejectsDuplicatesAndMissing(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "x", "same.txt")
 	b := filepath.Join(dir, "y", "SAME.txt")
@@ -387,13 +388,10 @@ func TestPlanFilesRejectsDuplicatesAndDirectories(t *testing.T) {
 		_ = os.MkdirAll(filepath.Dir(p), 0o755)
 		_ = os.WriteFile(p, nil, 0o644)
 	}
-	if _, err := PlanFiles([]string{a, b}); err == nil {
+	if _, err := PlanPaths([]string{a, b}); err == nil {
 		t.Fatal("duplicate names were accepted")
 	}
-	if _, err := PlanFiles([]string{dir}); err == nil {
-		t.Fatal("directory was accepted")
-	}
-	if _, err := PlanFiles([]string{filepath.Join(dir, "missing")}); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := PlanPaths([]string{filepath.Join(dir, "missing")}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing file: %v", err)
 	}
 }
@@ -673,7 +671,7 @@ func TestReceiverVersionMismatch(t *testing.T) {
 
 func TestFileNamedLikeStagingDir(t *testing.T) {
 	src, out := t.TempDir(), t.TempDir()
-	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{StagingDir: []byte("dotfile")}))
+	plan, err := PlanPaths(writeFiles(t, src, map[string][]byte{StagingDir: []byte("dotfile")}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,7 +708,7 @@ func TestLargeFileStriped(t *testing.T) {
 	size := 3*protocol.SegmentSize + 12345
 	contents := map[string][]byte{"big.bin": randomBytes(size, 42), "small": []byte("s")}
 	paths := writeFiles(t, src, contents)
-	plan, err := PlanFiles(paths)
+	plan, err := PlanPaths(paths)
 	if err != nil {
 		t.Fatal(err)
 	}

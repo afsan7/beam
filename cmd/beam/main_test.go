@@ -258,7 +258,6 @@ func TestCLIUsageErrors(t *testing.T) {
 		{"bogus"},
 		{"send"},
 		{"send", filepath.Join(dir, "missing")},
-		{"send", dir},
 		{"send", "--parallel", "0", file},
 		{"send", "--nope", file},
 		{"receive", "extra"},
@@ -345,5 +344,29 @@ func TestBinarySignalHandling(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "interrupted") {
 		t.Fatalf("stderr does not mention the interrupt:\n%s", stderr.String())
+	}
+}
+
+func TestCLISendFolder(t *testing.T) {
+	src := t.TempDir()
+	for rel, data := range map[string]string{"album/a.txt": "a", "album/sub/b.txt": "bb", "album/sub/c.txt": "ccc"} {
+		p := filepath.Join(src, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := t.TempDir()
+	s, r := runCLIPair(t, context.Background(), []string{filepath.Join(src, "album")}, []string{"--out", out}, "y\n")
+	if s.code != exitOK || r.code != exitOK {
+		t.Fatalf("exit codes: send %d, receive %d\n%s\n%s", s.code, r.code, s.stderr, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "album/") || !strings.Contains(r.stderr, "3 files") {
+		t.Fatalf("consent prompt does not summarize the folder:\n%s", r.stderr)
+	}
+	if data, err := os.ReadFile(filepath.Join(out, "album/sub/c.txt")); err != nil || string(data) != "ccc" {
+		t.Fatalf("album/sub/c.txt = %q, %v", data, err)
 	}
 }

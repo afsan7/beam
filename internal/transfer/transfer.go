@@ -37,6 +37,9 @@ type PeerFactory func() (*webrtc.PeerConnection, error)
 type Reporter interface {
 	// Status reports a lifecycle step, such as connecting or waiting for consent.
 	Status(msg string)
+	// Notice reports a one-off fact the user should see, such as a folder
+	// being saved under a new name.
+	Notice(msg string)
 	// Start is called once the receiver has accepted the manifest.
 	Start(m protocol.Manifest)
 	// FileStart is called when a file begins streaming.
@@ -123,6 +126,7 @@ var errFinished = errors.New("session finished")
 type nopReporter struct{}
 
 func (nopReporter) Status(string)                   {}
+func (nopReporter) Notice(string)                   {}
 func (nopReporter) Start(protocol.Manifest)         {}
 func (nopReporter) FileStart(protocol.Entry)        {}
 func (nopReporter) Progress(int64)                  {}
@@ -313,9 +317,9 @@ func (s *session) addPeer(pc *webrtc.PeerConnection, index int) *peer {
 			p.disconnects.Add(1)
 			switch {
 			case recovered:
-				s.rep.Status("Connection recovered")
+				s.rep.Notice("Connection recovered")
 			case index == 0:
-				s.rep.Status("Connected")
+				s.rep.Notice("Connected")
 			}
 		case webrtc.PeerConnectionStateDisconnected:
 			if !p.connected.Load() {

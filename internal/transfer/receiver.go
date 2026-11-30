@@ -65,6 +65,19 @@ type receiverRun struct {
 	connWG      sync.WaitGroup
 	completed   chan struct{}
 	answerDelay time.Duration
+
+	// folders maps each incoming top-level folder to the name it is saved
+	// under. Written by drive before accept, read-only afterwards.
+	folders map[string]string
+	// placed lists reserved folder names in order, for cleanup.
+	placedMu sync.Mutex
+	placed   []string
+}
+
+func (r *receiverRun) reserved() []string {
+	r.placedMu.Lock()
+	defer r.placedMu.Unlock()
+	return append([]string(nil), r.placed...)
 }
 
 // Run receives one transfer. It returns nil once every offered file has been
@@ -97,6 +110,10 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	s.close()
 	driver.Wait()
 	r.connWG.Wait()
+	if s.err != nil {
+		// Leave nothing behind for a failed transfer but files it saved.
+		r.store.RemoveEmptyFolders(r.reserved())
+	}
 	_ = r.store.Close()
 
 	if s.err != nil {
@@ -234,9 +251,13 @@ func (r *receiverRun) drive() error {
 	if err := r.store.Prepare(); err != nil {
 		return err
 	}
+	notices, err := r.placeFolders(manifest)
+	if err != nil {
+		return err
+	}
 	for _, e := range manifest.Entries {
 		if e.Dir {
-			if err := r.store.Mkdir(e); err != nil {
+			if err := r.store.Mkdir(r.dest(e.Path), e.Mode); err != nil {
 				return err
 			}
 		}
@@ -249,6 +270,9 @@ func (r *receiverRun) drive() error {
 	r.stateMu.Unlock()
 	r.accepted.Store(true)
 	r.rep.Start(manifest)
+	for _, n := range notices {
+		r.rep.Notice(n)
+	}
 	r.touch()
 	r.transferring.Store(true)
 	if err := r.sendControl(protocol.Message{T: protocol.TypeAccept}); err != nil {
@@ -451,7 +475,7 @@ func (in *inbound) begin(m protocol.Message) error {
 	if f == nil {
 		// Create the staging file without holding the lock other lanes need
 		// for every message; another lane may race to create it too.
-		p, err := r.store.Create(e)
+		p, err := r.store.Create(e, r.dest(e.Path))
 		if err != nil {
 			return err
 		}
@@ -536,4 +560,72 @@ func checkReserved(m protocol.Manifest) error {
 		}
 	}
 	return nil
+}
+
+// placeFolders reserves an output name for every top-level folder in the
+// manifest: its own name if free, otherwise the first free "name-N". An
+// incoming folder is therefore never merged into an existing one, just as an
+// incoming file never replaces an existing file.
+func (r *receiverRun) placeFolders(m protocol.Manifest) ([]string, error) {
+	modes := map[string]uint32{}
+	var tops []string
+	for _, e := range m.Entries {
+		top, _, nested := strings.Cut(e.Path, "/")
+		if !nested && !e.Dir {
+			continue
+		}
+		if _, ok := modes[top]; !ok {
+			tops = append(tops, top)
+			modes[top] = 0o755
+		}
+		if e.Dir && !nested {
+			modes[top] = e.Mode
+		}
+	}
+	var notices []string
+	r.folders = make(map[string]string, len(tops))
+	for _, top := range tops {
+		placed := false
+		for i := 0; i < 10000 && !placed; i++ {
+			name := top
+			if i > 0 {
+				name = withSuffix(top, fmt.Sprintf("-%d", i))
+			}
+			if strings.EqualFold(name, StagingDir) {
+				continue
+			}
+			created, err := r.store.ReserveDir(name, modes[top])
+			if err != nil {
+				return nil, err
+			}
+			if created {
+				r.folders[top] = name
+				r.placedMu.Lock()
+				r.placed = append(r.placed, name)
+				r.placedMu.Unlock()
+				placed = true
+				if i > 0 {
+					notices = append(notices, fmt.Sprintf("A folder named %s already exists here; saving the incoming one as %s", protocol.SanitizeText(top), protocol.SanitizeText(name)))
+				}
+			}
+		}
+		if !placed {
+			return nil, fmt.Errorf("%w: no free name for folder %q", errWrite, top)
+		}
+	}
+	return notices, nil
+}
+
+// dest maps a manifest path to its path in the output directory, following
+// any renamed top-level folder.
+func (r *receiverRun) dest(p string) string {
+	top, rest, nested := strings.Cut(p, "/")
+	name, ok := r.folders[top]
+	if !ok {
+		return p
+	}
+	if !nested {
+		return name
+	}
+	return name + "/" + rest
 }
