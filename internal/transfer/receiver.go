@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/afsan7/beam/internal/protocol"
@@ -15,7 +16,8 @@ import (
 // ReceiverOptions configure a Receiver.
 type ReceiverOptions struct {
 	Options
-	// Dir is the output directory. It is created if missing.
+	// Dir is the output directory. It is created, if missing, only once the
+	// transfer is accepted.
 	Dir string
 	// Confirm decides whether to accept the offered manifest. Required.
 	Confirm func(ctx context.Context, m protocol.Manifest) (bool, error)
@@ -24,11 +26,22 @@ type ReceiverOptions struct {
 // Receiver accepts one transfer into a directory.
 type Receiver struct {
 	opts ReceiverOptions
+
+	// answerDelay postpones answers for extra connections (tests only).
+	answerDelay time.Duration
 }
 
 // NewReceiver returns a receiver.
 func NewReceiver(opts ReceiverOptions) *Receiver {
 	return &Receiver{opts: opts}
+}
+
+// rxFile tracks the segments of one file being received.
+type rxFile struct {
+	partial  *Partial
+	started  map[int64]bool
+	finished int
+	total    int
 }
 
 type receiverRun struct {
@@ -37,18 +50,21 @@ type receiverRun struct {
 	confirm func(context.Context, protocol.Manifest) (bool, error)
 	start   time.Time
 
+	// accepted is read on every lane message, so it is atomic.
+	accepted atomic.Bool
+
 	stateMu   sync.Mutex
 	manifest  protocol.Manifest
-	accepted  bool
 	lanes     map[int]bool
-	started   map[int]bool
+	conns     map[int]bool
+	rx        map[int]*rxFile
 	saved     []string
-	committed int
 	files     int
-	// fileCount is the number of file entries in the accepted manifest.
 	fileCount int
 
-	completed chan struct{}
+	connWG      sync.WaitGroup
+	completed   chan struct{}
+	answerDelay time.Duration
 }
 
 // Run receives one transfer. It returns nil once every offered file has been
@@ -58,19 +74,19 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	if rcv.opts.Confirm == nil {
 		return Result{}, errors.New("transfer: Confirm is required")
 	}
-	store := NewStore(rcv.opts.Dir)
 	s, err := newSession(ctx, rcv.opts.Options)
 	if err != nil {
-		_ = store.Close()
 		return Result{}, err
 	}
 	r := &receiverRun{
-		session:   s,
-		store:     store,
-		confirm:   rcv.opts.Confirm,
-		lanes:     map[int]bool{},
-		started:   map[int]bool{},
-		completed: make(chan struct{}),
+		session:     s,
+		answerDelay: rcv.answerDelay,
+		store:       NewStore(rcv.opts.Dir),
+		confirm:     rcv.opts.Confirm,
+		lanes:       map[int]bool{},
+		conns:       map[int]bool{},
+		rx:          map[int]*rxFile{},
+		completed:   make(chan struct{}),
 	}
 
 	var driver sync.WaitGroup
@@ -80,7 +96,8 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	<-s.done
 	s.close()
 	driver.Wait()
-	_ = store.Close()
+	r.connWG.Wait()
+	_ = r.store.Close()
 
 	if s.err != nil {
 		return Result{}, s.err
@@ -96,7 +113,8 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 }
 
 func (r *receiverRun) setup(driver *sync.WaitGroup) error {
-	r.pc.OnDataChannel(r.onDataChannel)
+	primary := r.peers[0]
+	r.pc.OnDataChannel(func(dc *webrtc.DataChannel) { r.onDataChannel(dc, primary) })
 
 	offer, err := r.opts.Signaler.Receive(r.ctx)
 	if err != nil {
@@ -110,7 +128,7 @@ func (r *receiverRun) setup(driver *sync.WaitGroup) error {
 	if err != nil {
 		return fmt.Errorf("creating reply: %w", err)
 	}
-	if err := r.gather(answer); err != nil {
+	if err := r.gather(r.pc, answer); err != nil {
 		return err
 	}
 	if err := r.opts.Signaler.Send(r.ctx, *r.pc.LocalDescription()); err != nil {
@@ -131,8 +149,11 @@ func (r *receiverRun) setup(driver *sync.WaitGroup) error {
 	return nil
 }
 
-func (r *receiverRun) onDataChannel(dc *webrtc.DataChannel) {
-	if dc.Label() == protocol.ControlLabel {
+// onDataChannel admits the channels a connection may carry: the control
+// channel on the primary connection, and lane N only on connection N.
+func (r *receiverRun) onDataChannel(dc *webrtc.DataChannel, p *peer) {
+	conn := p.index
+	if dc.Label() == protocol.ControlLabel && conn == 0 {
 		r.session.mu.Lock()
 		dup := r.control != nil
 		r.session.mu.Unlock()
@@ -148,6 +169,9 @@ func (r *receiverRun) onDataChannel(dc *webrtc.DataChannel) {
 		return
 	}
 	index, err := protocol.ParseLaneLabel(dc.Label())
+	if err == nil && index != conn {
+		err = fmt.Errorf("%w: %s on connection %d", protocol.ErrProtocol, dc.Label(), conn)
+	}
 	if err != nil {
 		r.finish(err)
 		return
@@ -160,9 +184,13 @@ func (r *receiverRun) onDataChannel(dc *webrtc.DataChannel) {
 		r.finish(fmt.Errorf("%w: duplicate %s channel", protocol.ErrProtocol, dc.Label()))
 		return
 	}
-	in := &inbound{r: r, dc: dc}
+	in := &inbound{r: r, peer: p}
 	dc.OnMessage(in.onMessage)
-	dc.OnClose(func() { r.peerGone(ErrPeerClosed) })
+	dc.OnClose(func() {
+		if p.required() {
+			r.peerGone(ErrPeerClosed)
+		}
+	})
 }
 
 func (r *receiverRun) drive() error {
@@ -217,20 +245,21 @@ func (r *receiverRun) drive() error {
 	r.stateMu.Lock()
 	r.manifest = manifest
 	r.fileCount = manifest.Files()
-	r.accepted = true
 	r.start = time.Now()
 	r.stateMu.Unlock()
+	r.accepted.Store(true)
 	r.rep.Start(manifest)
 	r.touch()
 	r.transferring.Store(true)
 	if err := r.sendControl(protocol.Message{T: protocol.TypeAccept}); err != nil {
 		return err
 	}
-	if manifest.Files() == 0 {
+	if r.fileCount == 0 {
 		r.markComplete()
 	}
 
-	// Wait for every file, then for the sender's done (or its departure).
+	// Serve extra-connection offers until every file is saved, then wait for
+	// the sender's done (or its departure).
 	for {
 		select {
 		case <-r.completed:
@@ -241,32 +270,94 @@ func (r *receiverRun) drive() error {
 		case <-r.completed:
 			return r.awaitDone()
 		case m := <-r.messages:
-			if m.T == protocol.TypeDone && r.complete.Load() {
+			switch {
+			case m.T == protocol.TypePeerOffer:
+				if err := r.acceptConnection(m); err != nil {
+					return err
+				}
+			case m.T == protocol.TypeDone && r.complete.Load():
 				// The last file was confirmed while this loop was waiting.
 				r.finish(nil)
 				return nil
+			default:
+				return fmt.Errorf("%w: unexpected %q message during transfer", protocol.ErrProtocol, m.T)
 			}
-			return fmt.Errorf("%w: unexpected %q message during transfer", protocol.ErrProtocol, m.T)
 		case <-r.done:
 			return errFinished
 		}
 	}
 }
 
+// acceptConnection answers the sender's offer for extra connection m.Conn.
+// The answer is prepared in the background so the control loop keeps going.
+// An offer that is not a valid session description is a protocol violation;
+// any other failure only drops this optional connection (the sender then
+// never hears back and carries on without it).
+func (r *receiverRun) acceptConnection(m protocol.Message) error {
+	r.stateMu.Lock()
+	dup := r.conns[m.Conn]
+	r.conns[m.Conn] = true
+	r.stateMu.Unlock()
+	if dup {
+		return fmt.Errorf("%w: repeated offer for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	pc, err := r.opts.NewPeer()
+	if err != nil {
+		return nil // optional; the sender carries on without it
+	}
+	p := r.addPeer(pc, m.Conn)
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) { r.onDataChannel(dc, p) })
+
+	r.connWG.Add(1)
+	go func() {
+		defer r.connWG.Done()
+		err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: m.SDP})
+		if err != nil {
+			r.finish(fmt.Errorf("%w: bad offer for connection %d: %v", protocol.ErrProtocol, m.Conn, err))
+			return
+		}
+		if r.answerDelay > 0 {
+			select {
+			case <-time.After(r.answerDelay):
+			case <-r.done:
+				return
+			}
+		}
+		answer, err := pc.CreateAnswer(nil)
+		if err == nil {
+			err = r.gather(pc, answer)
+		}
+		if err == nil {
+			err = r.sendControl(protocol.Message{T: protocol.TypePeerAnswer, Conn: m.Conn, SDP: pc.LocalDescription().SDP})
+		}
+		if err != nil {
+			p.abandon()
+		}
+	}()
+	return nil
+}
+
 func (r *receiverRun) awaitDone() error {
 	timer := time.NewTimer(doneGrace)
 	defer timer.Stop()
-	select {
-	case m := <-r.messages:
-		if m.T != protocol.TypeDone {
+	for {
+		select {
+		case m := <-r.messages:
+			switch m.T {
+			case protocol.TypeDone:
+				r.finish(nil)
+				return nil
+			case protocol.TypePeerOffer:
+				continue // too late to be useful
+			}
 			return fmt.Errorf("%w: expected done, got %q", protocol.ErrProtocol, m.T)
+		case <-timer.C:
+			r.finish(nil)
+			return nil
+		case <-r.done:
+			return errFinished
 		}
-	case <-timer.C:
-	case <-r.done:
-		return errFinished
 	}
-	r.finish(nil)
-	return nil
 }
 
 func (r *receiverRun) markComplete() {
@@ -278,49 +369,46 @@ func (r *receiverRun) markComplete() {
 // inbound is the receive state of one lane. Its callback runs on the lane's
 // pion read loop, so messages are handled one at a time in order.
 type inbound struct {
-	r      *receiverRun
-	dc     *webrtc.DataChannel
+	r *receiverRun
+	// peer becomes required on the lane's first message: only then has the
+	// sender certainly committed to the connection (it may abandon one whose
+	// lane it has not seen open, even if this side has).
+	peer   *peer
+	opened bool
 	entry  protocol.Entry
-	active *Partial
+	file   *rxFile
+	seg    *Segment
 }
 
 func (in *inbound) onMessage(msg webrtc.DataChannelMessage) {
 	r := in.r
 	if r.finished() {
-		in.abort()
 		return
 	}
 	r.touch()
-	if err := in.handle(msg); err != nil {
-		in.abort()
-		r.finish(err)
+	if !in.opened {
+		in.opened = true
+		in.peer.markOpened()
 	}
-}
-
-func (in *inbound) abort() {
-	if in.active != nil {
-		in.active.Abort()
-		in.active = nil
+	if err := in.handle(msg); err != nil {
+		if in.file != nil {
+			in.file.partial.Abort()
+		}
+		r.finish(err)
 	}
 }
 
 func (in *inbound) handle(msg webrtc.DataChannelMessage) error {
 	r := in.r
-	r.stateMu.Lock()
-	accepted := r.accepted
-	r.stateMu.Unlock()
-	if !accepted {
+	if !r.accepted.Load() {
 		return fmt.Errorf("%w: file data before the transfer was accepted", protocol.ErrProtocol)
 	}
 
 	if !msg.IsString {
-		if in.active == nil {
+		if in.seg == nil {
 			return fmt.Errorf("%w: file data before begin", protocol.ErrProtocol)
 		}
-		if in.active.Written()+int64(len(msg.Data)) > in.entry.Size {
-			return fmt.Errorf("%w: more data than the declared size of %q", protocol.ErrProtocol, in.entry.Path)
-		}
-		if err := in.active.Write(msg.Data); err != nil {
+		if err := in.seg.Write(msg.Data); err != nil {
 			return err
 		}
 		r.rep.Progress(int64(len(msg.Data)))
@@ -343,46 +431,79 @@ func (in *inbound) handle(msg webrtc.DataChannelMessage) error {
 
 func (in *inbound) begin(m protocol.Message) error {
 	r := in.r
-	if in.active != nil {
-		return fmt.Errorf("%w: begin while %q is still open", protocol.ErrProtocol, in.entry.Path)
-	}
-	if m.Offset != 0 {
-		return fmt.Errorf("%w: unexpected offset %d", protocol.ErrProtocol, m.Offset)
+	if in.seg != nil {
+		return fmt.Errorf("%w: begin while a segment of %q is still open", protocol.ErrProtocol, in.entry.Path)
 	}
 	r.stateMu.Lock()
 	entries := r.manifest.Entries
-	valid := m.ID < len(entries) && !entries[m.ID].Dir && !r.started[m.ID]
-	if valid {
-		r.started[m.ID] = true
-	}
-	r.stateMu.Unlock()
-	if !valid {
-		return fmt.Errorf("%w: begin for unknown or repeated entry %d", protocol.ErrProtocol, m.ID)
+	if m.ID >= len(entries) || entries[m.ID].Dir {
+		r.stateMu.Unlock()
+		return fmt.Errorf("%w: begin for unknown entry %d", protocol.ErrProtocol, m.ID)
 	}
 	e := entries[m.ID]
-	p, err := r.store.Create(e)
-	if err != nil {
-		return err
+	if !protocol.ValidSegment(e.Size, m.Offset) {
+		r.stateMu.Unlock()
+		return fmt.Errorf("%w: invalid segment offset %d for %q", protocol.ErrProtocol, m.Offset, e.Path)
 	}
-	in.entry, in.active = e, p
-	r.rep.FileStart(e)
+	f := r.rx[m.ID]
+	r.stateMu.Unlock()
+
+	if f == nil {
+		// Create the staging file without holding the lock other lanes need
+		// for every message; another lane may race to create it too.
+		p, err := r.store.Create(e)
+		if err != nil {
+			return err
+		}
+		r.stateMu.Lock()
+		if f = r.rx[m.ID]; f == nil {
+			f = &rxFile{partial: p, started: map[int64]bool{}, total: protocol.Segments(e.Size)}
+			r.rx[m.ID] = f
+			p = nil
+		}
+		r.stateMu.Unlock()
+		if p != nil {
+			p.Abort()
+		} else {
+			r.rep.FileStart(e)
+		}
+	}
+
+	r.stateMu.Lock()
+	repeated := f.started[m.Offset]
+	f.started[m.Offset] = true
+	r.stateMu.Unlock()
+	if repeated {
+		return fmt.Errorf("%w: repeated segment %d of %q", protocol.ErrProtocol, m.Offset, e.Path)
+	}
+	in.entry, in.file = e, f
+	in.seg = f.partial.Segment(m.Offset, protocol.SegmentLen(e.Size, m.Offset))
 	return nil
 }
 
 func (in *inbound) end(m protocol.Message) error {
 	r := in.r
-	if in.active == nil || m.ID != in.entry.ID {
-		return fmt.Errorf("%w: end for entry %d that is not open on this lane", protocol.ErrProtocol, m.ID)
+	if in.seg == nil || m.ID != in.entry.ID || m.Offset != in.seg.off {
+		return fmt.Errorf("%w: end for a segment that is not open on this lane", protocol.ErrProtocol)
 	}
-	if got := in.active.Written(); got != in.entry.Size {
-		return fmt.Errorf("%w: %q ended after %d of %d bytes", protocol.ErrProtocol, in.entry.Path, got, in.entry.Size)
+	if err := in.seg.Finish(m.SHA256); err != nil {
+		return err
 	}
-	p, e := in.active, in.entry
-	in.active = nil
-	// Flushing and syncing a large file can take a while; keep both sides'
-	// idle watchdogs informed.
+	e, f := in.entry, in.file
+	in.seg, in.file = nil, nil
+
+	r.stateMu.Lock()
+	f.finished++
+	whole := f.finished == f.total
+	r.stateMu.Unlock()
+	if !whole {
+		return nil
+	}
+
+	// Syncing a large file can take a while; keep both sides' idle
+	// watchdogs informed.
 	stop := r.heartbeat()
-	dest, err := p.Commit(m.SHA256)
+	dest, err := f.partial.Commit()
 	stop()
 	if err != nil {
 		return err
@@ -391,8 +512,7 @@ func (in *inbound) end(m protocol.Message) error {
 	r.stateMu.Lock()
 	r.saved = append(r.saved, dest)
 	r.files++
-	r.committed++
-	last := r.committed == r.fileCount
+	last := r.files == r.fileCount
 	r.stateMu.Unlock()
 	// Mark completion before the final ack, so the sender's done (which can
 	// only follow the ack) always finds the transfer complete.

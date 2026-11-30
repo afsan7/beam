@@ -76,7 +76,7 @@ func TestParseLaneLabel(t *testing.T) {
 			t.Fatalf("ParseLaneLabel(%q) = %d, %v", LaneLabel(i), n, err)
 		}
 	}
-	for _, label := range []string{"lane-", "lane-16", "lane-01", "lane--1", "lane-+1", "lane-999999999999", "file-0", "control"} {
+	for _, label := range []string{"lane-", "lane-8", "lane-16", "lane-01", "lane--1", "lane-+1", "lane-999999999999", "file-0", "control"} {
 		if _, err := ParseLaneLabel(label); err == nil {
 			t.Errorf("ParseLaneLabel(%q) succeeded", label)
 		}
@@ -173,5 +173,38 @@ func TestValidateManifest(t *testing.T) {
 func TestSanitizeTextBidi(t *testing.T) {
 	if got := SanitizeText("invoice\u202efdp.exe"); got != "invoice?fdp.exe" {
 		t.Fatalf("SanitizeText = %q", got)
+	}
+}
+
+func TestSegments(t *testing.T) {
+	cases := []struct {
+		size int64
+		n    int
+		last int64
+	}{
+		{0, 1, 0}, {1, 1, 1}, {SegmentSize, 1, SegmentSize}, {SegmentSize + 1, 2, 1}, {3*SegmentSize - 5, 3, SegmentSize - 5},
+	}
+	for _, tc := range cases {
+		if got := Segments(tc.size); got != tc.n {
+			t.Errorf("Segments(%d) = %d, want %d", tc.size, got, tc.n)
+		}
+		lastOff := int64(tc.n-1) * SegmentSize
+		if !ValidSegment(tc.size, lastOff) || SegmentLen(tc.size, lastOff) != tc.last {
+			t.Errorf("last segment of %d: valid=%v len=%d, want len %d", tc.size, ValidSegment(tc.size, lastOff), SegmentLen(tc.size, lastOff), tc.last)
+		}
+		if ValidSegment(tc.size, int64(tc.n)*SegmentSize) || ValidSegment(tc.size, 1) && tc.size > 1 {
+			t.Errorf("out-of-range or unaligned segment accepted for size %d", tc.size)
+		}
+	}
+}
+
+func TestDecodePeerMessages(t *testing.T) {
+	for _, s := range []string{`{"t":"peer_offer","conn":0,"sdp":"x"}`, `{"t":"peer_offer","conn":8,"sdp":"x"}`, `{"t":"peer_answer","conn":1}`} {
+		if _, err := Decode([]byte(s)); !errors.Is(err, ErrProtocol) {
+			t.Errorf("Decode(%s) = %v, want protocol error", s, err)
+		}
+	}
+	if m, err := Decode([]byte(`{"t":"peer_answer","conn":3,"sdp":"v=0"}`)); err != nil || m.Conn != 3 {
+		t.Fatalf("valid peer_answer: %+v %v", m, err)
 	}
 }

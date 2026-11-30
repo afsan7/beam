@@ -41,9 +41,17 @@ const (
 	iceKeepaliveInterval   = 2 * time.Second
 )
 
+// sctpReceiveBuffer is the SCTP receive window. Throughput on a connection is
+// at most window/RTT, so pion's 1 MiB default caps a 40 ms path near 25 MB/s.
+const sctpReceiveBuffer = 8 << 20
+
 func newSettings() webrtc.SettingEngine {
 	settings := webrtc.SettingEngine{}
 	settings.SetICETimeouts(iceDisconnectedTimeout, 0, iceKeepaliveInterval)
+	settings.SetSCTPMaxReceiveBufferSize(sctpReceiveBuffer)
+	// DTLS already authenticates every packet, so SCTP's CRC32c adds nothing
+	// (RFC 9653). Both peers must agree; pion negotiates it.
+	settings.EnableSCTPZeroChecksum(true)
 	return settings
 }
 

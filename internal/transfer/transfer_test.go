@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -422,7 +423,7 @@ type fakeSender struct {
 	opened  chan struct{}
 }
 
-func startFakeSender(t *testing.T, out string, confirm func(context.Context, protocol.Manifest) (bool, error)) (*fakeSender, <-chan error) {
+func startFakeSender(t *testing.T, out string, confirm func(context.Context, protocol.Manifest) (bool, error), extraLabels ...string) (*fakeSender, <-chan error) {
 	t.Helper()
 	pc, err := netconfig.Loopback()()
 	if err != nil {
@@ -432,6 +433,9 @@ func startFakeSender(t *testing.T, out string, confirm func(context.Context, pro
 	f := &fakeSender{t: t, pc: pc, msgs: make(chan protocol.Message, 16), opened: make(chan struct{})}
 	f.control, _ = pc.CreateDataChannel(protocol.ControlLabel, nil)
 	f.lane, _ = pc.CreateDataChannel(protocol.LaneLabel(0), nil)
+	for _, label := range extraLabels {
+		_, _ = pc.CreateDataChannel(label, nil)
+	}
 	var once sync.Once
 	f.control.OnOpen(func() { once.Do(func() { close(f.opened) }) })
 	f.control.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -592,6 +596,28 @@ func TestReceiverRejectsBadData(t *testing.T) {
 		"unknown id": func(f *fakeSender) {
 			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 7})
 		},
+		"unaligned segment": func(f *fakeSender) {
+			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0, Offset: 2})
+		},
+		"segment past end": func(f *fakeSender) {
+			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0, Offset: protocol.SegmentSize})
+		},
+		"begin while open": func(f *fakeSender) {
+			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0})
+			_ = f.lane.Send(payload[:2])
+			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0})
+		},
+		"end for other segment": func(f *fakeSender) {
+			f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0})
+			_ = f.lane.Send(payload)
+			f.send(f.lane, protocol.Message{T: protocol.TypeEnd, ID: 0, Offset: protocol.SegmentSize, SHA256: sha(payload)})
+		},
+		"peer offer for connection 0": func(f *fakeSender) {
+			_ = f.control.SendText(`{"t":"peer_offer","conn":0,"sdp":"x"}`)
+		},
+		"garbage peer offer": func(f *fakeSender) {
+			f.send(f.control, protocol.Message{T: protocol.TypePeerOffer, Conn: 1, SDP: "not sdp"})
+		},
 		"binary control": func(f *fakeSender) {
 			_ = f.control.Send([]byte{1, 2, 3})
 		},
@@ -656,4 +682,69 @@ func TestFileNamedLikeStagingDir(t *testing.T) {
 		t.Fatalf("sender: %v, receiver: %v", res.sendErr, res.recvErr)
 	}
 	assertOutput(t, out, StagingDir+"-1")
+}
+
+func TestReceiverRejectsLaneOnWrongConnection(t *testing.T) {
+	out := t.TempDir()
+	_, result := startFakeSender(t, out, nil, protocol.LaneLabel(1))
+	if err := waitErr(t, result); !errors.Is(err, protocol.ErrProtocol) {
+		t.Fatalf("receiver: %v, want protocol error", err)
+	}
+}
+
+func TestReceiverRejectsPeerOfferBeforeAccept(t *testing.T) {
+	out := t.TempDir()
+	f, result := startFakeSender(t, out, nil)
+	f.send(f.control, protocol.Message{T: protocol.TypeHello, Version: protocol.Version})
+	f.expect(protocol.TypeHello)
+	f.send(f.control, protocol.Message{T: protocol.TypePeerOffer, Conn: 1, SDP: "v=0"})
+	if err := waitErr(t, result); !errors.Is(err, protocol.ErrProtocol) {
+		t.Fatalf("receiver: %v, want protocol error", err)
+	}
+}
+
+// TestLargeFileStriped sends a file of several segments over several
+// connections and checks it arrives intact.
+func TestLargeFileStriped(t *testing.T) {
+	src, out := t.TempDir(), t.TempDir()
+	size := 3*protocol.SegmentSize + 12345
+	contents := map[string][]byte{"big.bin": randomBytes(size, 42), "small": []byte("s")}
+	paths := writeFiles(t, src, contents)
+	plan, err := PlanFiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := runPair(t, plan, out, pairConfig{lanes: 4})
+	if res.sendErr != nil || res.recvErr != nil {
+		t.Fatalf("sender: %v, receiver: %v", res.sendErr, res.recvErr)
+	}
+	assertOutput(t, out, "big.bin", "small")
+	for _, p := range paths {
+		if digest(t, p) != digest(t, filepath.Join(out, filepath.Base(p))) {
+			t.Fatalf("%s differs", filepath.Base(p))
+		}
+	}
+}
+
+// TestReceiverRejectsRepeatedSegment completes the first segment of a
+// two-segment file, then begins that same segment again.
+func TestReceiverRejectsRepeatedSegment(t *testing.T) {
+	out := t.TempDir()
+	f, result := startFakeSender(t, out, nil)
+	f.handshake(oneFile("two-segments", protocol.SegmentSize+1))
+	f.expect(protocol.TypeAccept)
+	seg := randomBytes(protocol.SegmentSize, 3)
+	f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0})
+	for rest := seg; len(rest) > 0; rest = rest[protocol.ChunkSize:] {
+		if err := f.lane.Send(rest[:protocol.ChunkSize]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.send(f.lane, protocol.Message{T: protocol.TypeEnd, ID: 0, SHA256: sha(seg)})
+	f.send(f.lane, protocol.Message{T: protocol.TypeBegin, ID: 0})
+	err := waitErr(t, result)
+	if !errors.Is(err, protocol.ErrProtocol) || !strings.Contains(err.Error(), "repeated segment") {
+		t.Fatalf("receiver: %v, want a repeated-segment protocol error", err)
+	}
+	assertOutput(t, out)
 }

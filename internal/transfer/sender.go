@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/afsan7/beam/internal/protocol"
@@ -21,14 +22,15 @@ const (
 	laneLowWater  = 1 << 20
 )
 
-// DefaultLanes is the default number of files sent concurrently.
+// DefaultLanes is the default number of parallel lanes (and connections).
 const DefaultLanes = 4
 
 // SenderOptions configure a Sender.
 type SenderOptions struct {
 	Options
-	// Lanes is the number of files streamed concurrently, between 1 and
-	// protocol.MaxLanes. Zero means DefaultLanes.
+	// Lanes is the number of parallel lanes, each on its own peer connection,
+	// between 1 and protocol.MaxLanes. Zero means DefaultLanes. Fewer are used
+	// when there are fewer segments to send.
 	Lanes int
 }
 
@@ -36,6 +38,9 @@ type SenderOptions struct {
 type Sender struct {
 	plan Plan
 	opts SenderOptions
+
+	// extrasUsed counts extra connections that carried data (tests only).
+	extrasUsed atomic.Int32
 }
 
 // NewSender returns a sender for plan.
@@ -44,19 +49,36 @@ func NewSender(plan Plan, opts SenderOptions) *Sender {
 }
 
 type lane struct {
-	dc  *webrtc.DataChannel
-	low chan struct{}
+	index int
+	dc    *webrtc.DataChannel
+	low   chan struct{}
+}
+
+// job is one file segment to send.
+type job struct {
+	id     int
+	offset int64
 }
 
 type senderRun struct {
 	*session
-	plan  Plan
-	lanes []*lane
-	start time.Time
+	sender *Sender
+	plan   Plan
+	lanes  int
+	jobs   chan job
+	start  time.Time
 
-	ackMu sync.Mutex
-	sent  map[int]bool // file id -> fully streamed
-	acked map[int]bool
+	// workers tracks every goroutine Run must wait for; spawn refuses new
+	// ones once Run has begun waiting.
+	workerMu sync.Mutex
+	stopping bool
+	workers  sync.WaitGroup
+
+	answers map[int]chan string // extra connection -> its answer
+
+	ackMu    sync.Mutex
+	sentSegs map[int]int // file id -> segments fully sent
+	acked    map[int]bool
 }
 
 // Run performs the transfer. It returns nil only after the receiver has
@@ -66,15 +88,29 @@ func (snd *Sender) Run(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	r := &senderRun{session: s, plan: snd.plan, sent: map[int]bool{}, acked: map[int]bool{}}
+	r := &senderRun{
+		session:  s,
+		sender:   snd,
+		plan:     snd.plan,
+		lanes:    snd.laneCount(),
+		jobs:     make(chan job),
+		answers:  map[int]chan string{},
+		sentSegs: map[int]int{},
+		acked:    map[int]bool{},
+	}
+	for c := 1; c < r.lanes; c++ {
+		r.answers[c] = make(chan string, 1)
+	}
 
-	var workers sync.WaitGroup
-	if err := r.setup(snd.laneCount(), &workers); err != nil {
+	if err := r.setup(); err != nil {
 		s.finish(err)
 	}
 	<-s.done
 	s.close()
-	workers.Wait()
+	r.workerMu.Lock()
+	r.stopping = true
+	r.workerMu.Unlock()
+	r.workers.Wait()
 
 	if s.err != nil {
 		return Result{}, s.err
@@ -86,45 +122,85 @@ func (snd *Sender) Run(ctx context.Context) (Result, error) {
 	}, nil
 }
 
+// laneCount is the requested number of lanes, limited to the number of
+// segments to send.
 func (snd *Sender) laneCount() int {
 	n := snd.opts.Lanes
 	if n <= 0 {
 		n = DefaultLanes
 	}
-	n = min(n, protocol.MaxLanes, snd.plan.Manifest.Files())
-	return n
+	segments := 0
+	for _, e := range snd.plan.Manifest.Entries {
+		if !e.Dir {
+			segments += protocol.Segments(e.Size)
+		}
+		if segments >= protocol.MaxLanes {
+			break
+		}
+	}
+	return max(1, min(n, protocol.MaxLanes, segments))
 }
 
-func (r *senderRun) setup(lanes int, workers *sync.WaitGroup) error {
+// spawn runs fn in a tracked goroutine unless Run is already shutting down.
+func (r *senderRun) spawn(fn func()) {
+	r.workerMu.Lock()
+	defer r.workerMu.Unlock()
+	if r.stopping {
+		return
+	}
+	r.workers.Add(1)
+	go func() {
+		defer r.workers.Done()
+		fn()
+	}()
+}
+
+// newLane creates lane index on pc. The caller installs its OnOpen handler.
+func (r *senderRun) newLane(pc *webrtc.PeerConnection, index int) (*lane, error) {
+	dc, err := pc.CreateDataChannel(protocol.LaneLabel(index), nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating lane %d: %w", index, err)
+	}
+	l := &lane{index: index, dc: dc, low: make(chan struct{}, 1)}
+	dc.SetBufferedAmountLowThreshold(laneLowWater)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case l.low <- struct{}{}:
+		default:
+		}
+	})
+	return l, nil
+}
+
+func (r *senderRun) setup() error {
 	control, err := r.pc.CreateDataChannel(protocol.ControlLabel, nil)
 	if err != nil {
 		return fmt.Errorf("creating control channel: %w", err)
 	}
 	r.attachControl(control)
-
-	for i := range lanes {
-		dc, err := r.pc.CreateDataChannel(protocol.LaneLabel(i), nil)
-		if err != nil {
-			return fmt.Errorf("creating lane %d: %w", i, err)
-		}
-		l := &lane{dc: dc, low: make(chan struct{}, 1)}
-		dc.SetBufferedAmountLowThreshold(laneLowWater)
-		dc.OnBufferedAmountLow(func() {
+	accepted := make(chan struct{})
+	l0, err := r.newLane(r.pc, 0)
+	if err != nil {
+		return err
+	}
+	primary := r.peers[0]
+	l0.dc.OnOpen(func() {
+		r.spawn(func() {
 			select {
-			case l.low <- struct{}{}:
-			default:
+			case <-accepted:
+				r.work(l0, primary)
+			case <-r.done:
 			}
 		})
-		dc.OnClose(func() { r.peerGone(ErrPeerClosed) })
-		r.lanes = append(r.lanes, l)
-	}
+	})
+	l0.dc.OnClose(func() { r.peerGone(ErrPeerClosed) })
 
 	r.rep.Status("Preparing connection")
 	offer, err := r.pc.CreateOffer(nil)
 	if err != nil {
 		return fmt.Errorf("creating offer: %w", err)
 	}
-	if err := r.gather(offer); err != nil {
+	if err := r.gather(r.pc, offer); err != nil {
 		return err
 	}
 	if err := r.opts.Signaler.Send(r.ctx, *r.pc.LocalDescription()); err != nil {
@@ -142,17 +218,15 @@ func (r *senderRun) setup(lanes int, workers *sync.WaitGroup) error {
 		return err
 	}
 
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		if err := r.drive(workers); err != nil && !errors.Is(err, errFinished) {
+	r.spawn(func() {
+		if err := r.drive(accepted); err != nil && !errors.Is(err, errFinished) {
 			r.finish(err)
 		}
-	}()
+	})
 	return nil
 }
 
-func (r *senderRun) drive(workers *sync.WaitGroup) error {
+func (r *senderRun) drive(accepted chan struct{}) error {
 	if err := r.hello(true); err != nil {
 		return err
 	}
@@ -182,47 +256,27 @@ func (r *senderRun) drive(workers *sync.WaitGroup) error {
 	r.rep.Start(r.plan.Manifest)
 	r.touch()
 	r.transferring.Store(true)
-
-	jobs := make(chan int)
-	for _, l := range r.lanes {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			buf := make([]byte, protocol.ChunkSize)
-			for id := range jobs {
-				if err := r.sendFile(l, id, buf); err != nil {
-					if !errors.Is(err, errFinished) {
-						r.finish(err)
-					}
-					return
-				}
-			}
-		}()
+	r.spawn(r.feed)
+	close(accepted)
+	for c := 1; c < r.lanes; c++ {
+		r.spawn(func() { r.openConnection(c) })
 	}
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		defer close(jobs)
-		for _, e := range r.plan.Manifest.Entries {
-			if e.Dir {
-				continue
-			}
-			select {
-			case jobs <- e.ID:
-			case <-r.done:
-				return
-			}
-		}
-	}()
 
-	for remaining := r.plan.Manifest.Files(); remaining > 0; remaining-- {
-		m, err := r.expect(protocol.TypeAck)
+	for remaining := r.plan.Manifest.Files(); remaining > 0; {
+		m, err := r.expect(protocol.TypeAck, protocol.TypePeerAnswer)
 		if err != nil {
 			return err
+		}
+		if m.T == protocol.TypePeerAnswer {
+			if err := r.deliverAnswer(m); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.recordAck(m.ID); err != nil {
 			return err
 		}
+		remaining--
 	}
 
 	r.complete.Store(true)
@@ -232,10 +286,120 @@ func (r *senderRun) drive(workers *sync.WaitGroup) error {
 	return nil
 }
 
+// feed queues every file segment in manifest order.
+func (r *senderRun) feed() {
+	defer close(r.jobs)
+	for _, e := range r.plan.Manifest.Entries {
+		if e.Dir {
+			continue
+		}
+		for i := range protocol.Segments(e.Size) {
+			select {
+			case r.jobs <- job{id: e.ID, offset: int64(i) * protocol.SegmentSize}:
+			case <-r.done:
+				return
+			}
+		}
+	}
+}
+
+// work sends queued segments on l, which travels on p, until the queue is
+// empty.
+func (r *senderRun) work(l *lane, p *peer) {
+	buf := make([]byte, protocol.ChunkSize)
+	first := true
+	for j := range r.jobs {
+		if first && p.index > 0 {
+			r.sender.extrasUsed.Add(1)
+		}
+		first = false
+		if err := r.sendSegment(l, j, buf); err != nil {
+			if !errors.Is(err, errFinished) {
+				r.finish(err)
+			}
+			return
+		}
+	}
+}
+
+// openConnection negotiates extra connection c, which carries lane c. It runs
+// after acceptance. The offer can queue behind file data on the primary
+// connection, so there is no deadline for the receiver's answer; once it has
+// arrived, a connection whose lane does not open within ConnectTimeout is
+// abandoned and the other lanes carry its share. Once its lane is open it is
+// required like the primary connection (see peer).
+func (r *senderRun) openConnection(c int) {
+	pc, err := r.opts.NewPeer()
+	if err != nil {
+		return
+	}
+	p := r.addPeer(pc, c)
+	l, err := r.newLane(pc, c)
+	if err != nil {
+		p.abandon()
+		return
+	}
+	opened := make(chan struct{})
+	l.dc.OnOpen(func() {
+		close(opened)
+		if p.markOpened() {
+			r.spawn(func() { r.work(l, p) })
+		}
+	})
+	l.dc.OnClose(func() {
+		if p.required() {
+			r.peerGone(ErrPeerClosed)
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err == nil {
+		err = r.gather(pc, offer)
+	}
+	if err == nil {
+		err = r.sendControl(protocol.Message{T: protocol.TypePeerOffer, Conn: c, SDP: pc.LocalDescription().SDP})
+	}
+	if err != nil {
+		p.abandon()
+		return
+	}
+	select {
+	case sdp := <-r.answers[c]:
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
+			p.abandon()
+			return
+		}
+	case <-r.done:
+		return
+	}
+	timer := time.NewTimer(r.opts.ConnectTimeout)
+	defer timer.Stop()
+	select {
+	case <-opened:
+	case <-timer.C:
+		p.abandon()
+	case <-r.done:
+	}
+}
+
+func (r *senderRun) deliverAnswer(m protocol.Message) error {
+	ch, ok := r.answers[m.Conn]
+	if !ok {
+		return fmt.Errorf("%w: answer for unknown connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	select {
+	case ch <- m.SDP:
+		return nil
+	default:
+		return fmt.Errorf("%w: repeated answer for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+}
+
 func (r *senderRun) recordAck(id int) error {
 	entries := r.plan.Manifest.Entries
 	r.ackMu.Lock()
-	valid := id >= 0 && id < len(entries) && !entries[id].Dir && r.sent[id] && !r.acked[id]
+	valid := id >= 0 && id < len(entries) && !entries[id].Dir &&
+		r.sentSegs[id] == protocol.Segments(entries[id].Size) && !r.acked[id]
 	if valid {
 		r.acked[id] = true
 	}
@@ -247,40 +411,42 @@ func (r *senderRun) recordAck(id int) error {
 	return nil
 }
 
-// sendFile streams one file on l: begin, its bytes in chunks with
-// back-pressure, then end with its SHA-256. The source must still match the
-// size and modification time recorded in the manifest.
-func (r *senderRun) sendFile(l *lane, id int, buf []byte) error {
-	e := r.plan.Manifest.Entries[id]
-	f, err := os.Open(r.plan.Paths[id])
+// sendSegment streams one segment on l: begin, its bytes in chunks with
+// back-pressure, then end with the segment's SHA-256. The source must still
+// match the size and modification time recorded in the manifest.
+func (r *senderRun) sendSegment(l *lane, j job, buf []byte) error {
+	e := r.plan.Manifest.Entries[j.id]
+	path := r.plan.Paths[j.id]
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("opening %s: %w", r.plan.Paths[id], err)
+		return fmt.Errorf("opening %s: %w", path, err)
 	}
 	defer f.Close()
 	if err := checkUnchanged(f, e); err != nil {
 		return err
 	}
 
-	if err := sendMessage(l.dc, protocol.Message{T: protocol.TypeBegin, ID: id}); err != nil {
-		return err
+	if err := sendMessage(l.dc, protocol.Message{T: protocol.TypeBegin, ID: j.id, Offset: j.offset}); err != nil {
+		return r.sendErr(err)
 	}
-	r.rep.FileStart(e)
+	if j.offset == 0 {
+		r.rep.FileStart(e)
+	}
 
+	length := protocol.SegmentLen(e.Size, j.offset)
+	src := io.NewSectionReader(f, j.offset, length)
 	h := sha256.New()
-	for remaining := e.Size; remaining > 0; {
+	for remaining := length; remaining > 0; {
 		n := int(min(int64(len(buf)), remaining))
-		if _, err := io.ReadFull(f, buf[:n]); err != nil {
+		if _, err := io.ReadFull(src, buf[:n]); err != nil {
 			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-				return fmt.Errorf("%w: %s got shorter while being sent", errSourceChanged, r.plan.Paths[id])
+				return fmt.Errorf("%w: %s got shorter while being sent", errSourceChanged, path)
 			}
-			return fmt.Errorf("reading %s: %w", r.plan.Paths[id], err)
+			return fmt.Errorf("reading %s: %w", path, err)
 		}
 		h.Write(buf[:n])
 		if err := l.dc.Send(buf[:n]); err != nil {
-			if r.finished() {
-				return errFinished
-			}
-			return fmt.Errorf("sending %s: %w", e.Path, err)
+			return r.sendErr(fmt.Errorf("sending %s: %w", e.Path, err))
 		}
 		remaining -= int64(n)
 		r.touch()
@@ -292,14 +458,29 @@ func (r *senderRun) sendFile(l *lane, id int, buf []byte) error {
 	if err := checkUnchanged(f, e); err != nil {
 		return err
 	}
-	if n, _ := f.Read(buf[:1]); n > 0 {
-		return fmt.Errorf("%w: %s grew while being sent", errSourceChanged, r.plan.Paths[id])
+	if j.offset+length == e.Size {
+		if n, _ := f.ReadAt(buf[:1], e.Size); n > 0 {
+			return fmt.Errorf("%w: %s grew while being sent", errSourceChanged, path)
+		}
 	}
 
 	r.ackMu.Lock()
-	r.sent[id] = true
+	r.sentSegs[j.id]++
 	r.ackMu.Unlock()
-	return sendMessage(l.dc, protocol.Message{T: protocol.TypeEnd, ID: id, SHA256: hex.EncodeToString(h.Sum(nil))})
+	end := protocol.Message{T: protocol.TypeEnd, ID: j.id, Offset: j.offset, SHA256: hex.EncodeToString(h.Sum(nil))}
+	if err := sendMessage(l.dc, end); err != nil {
+		return r.sendErr(err)
+	}
+	return nil
+}
+
+// sendErr reports a send failure, or errFinished if the session already
+// ended (the channel was closed underneath the send).
+func (r *senderRun) sendErr(err error) error {
+	if r.finished() {
+		return errFinished
+	}
+	return err
 }
 
 // waitBuffer blocks while the lane's send buffer is above the high-water mark.

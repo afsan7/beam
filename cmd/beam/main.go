@@ -197,7 +197,7 @@ func (e *env) send(ctx context.Context, args []string) error {
 	fs.SetOutput(e.stderr)
 	var c common
 	c.register(fs)
-	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("files to send at once (1-%d)", protocol.MaxLanes))
+	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("parallel connections to use (1-%d)", protocol.MaxLanes))
 	fs.Usage = func() {
 		printCommandUsage(fs, "send [flags] <file>...", "Send files. Prints an offer for the receiver, then waits for its reply.")
 	}

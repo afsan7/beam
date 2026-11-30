@@ -152,10 +152,12 @@ type session struct {
 
 	iceConnected chan struct{}
 	iceOnce      sync.Once
-	// disconnects counts transitions to disconnected, so a reconnect timer
-	// can tell whether the connection recovered in the meantime.
-	disconnects atomic.Int64
-	connected   atomic.Bool
+
+	// peers holds every peer connection: the primary one (index 0) with the
+	// control channel, and extra ones that each carry one lane. Guarded by mu;
+	// peersClosed is set once close has taken over closing them.
+	peers       []*peer
+	peersClosed bool
 
 	transferring atomic.Bool
 	lastActivity atomic.Int64
@@ -204,32 +206,7 @@ func newSession(parent context.Context, opts Options) (*session, error) {
 			s.iceOnce.Do(func() { close(s.iceConnected) })
 		}
 	})
-	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		switch state {
-		case webrtc.PeerConnectionStateConnected:
-			if s.connected.Swap(true) {
-				s.rep.Status("Connection recovered")
-			} else {
-				s.rep.Status("Connected")
-			}
-			s.disconnects.Add(1)
-		case webrtc.PeerConnectionStateDisconnected:
-			if !s.connected.Load() {
-				return
-			}
-			s.rep.Status("Connection interrupted; waiting for it to recover")
-			gen := s.disconnects.Add(1)
-			time.AfterFunc(reconnectGrace, func() {
-				if s.disconnects.Load() == gen {
-					s.peerGone(fmt.Errorf("%w: disconnected for %s", ErrConnectionFailed, reconnectGrace))
-				}
-			})
-		case webrtc.PeerConnectionStateFailed:
-			s.peerGone(ErrConnectionFailed)
-		case webrtc.PeerConnectionStateClosed:
-			s.peerGone(ErrPeerClosed)
-		}
-	})
+	s.addPeer(pc, 0)
 
 	go func() {
 		select {
@@ -240,6 +217,128 @@ func newSession(parent context.Context, opts Options) (*session, error) {
 	}()
 	go s.watchIdle()
 	return s, nil
+}
+
+// peer is one peer connection of a session.
+type peer struct {
+	pc    *webrtc.PeerConnection
+	index int
+	// disconnects counts state changes so a reconnect timer can tell whether
+	// the connection recovered in the meantime.
+	disconnects atomic.Int64
+	connected   atomic.Bool
+
+	// An extra connection is optional until its lane opens: one that never
+	// comes up is abandoned without ending the session. From the moment its
+	// lane opens it is required like the primary connection, so losing it
+	// ends the session (after reconnectGrace, if it only disconnects). All
+	// connections share one network path, so failing over between them
+	// would add risk for little gain. opened and abandoned are exclusive.
+	mu        sync.Mutex
+	opened    bool
+	abandoned bool
+}
+
+// markOpened records that p's lane is open, which makes p required. It
+// reports false if p was already abandoned.
+func (p *peer) markOpened() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.abandoned {
+		return false
+	}
+	p.opened = true
+	return true
+}
+
+// required reports whether losing p must end the session.
+func (p *peer) required() bool {
+	if p.index == 0 {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.opened
+}
+
+// abandon closes an extra connection whose lane has not opened, without
+// ending the session. It does nothing (and reports false) once the lane is
+// open.
+func (p *peer) abandon() bool {
+	p.mu.Lock()
+	if p.opened || p.abandoned {
+		p.mu.Unlock()
+		return false
+	}
+	p.abandoned = true
+	p.mu.Unlock()
+	_ = p.pc.Close()
+	return true
+}
+
+// addPeer registers pc and ends the session if a required connection fails,
+// closes, or stays disconnected for reconnectGrace after having connected. A
+// connection added after the session started closing is closed at once.
+func (s *session) addPeer(pc *webrtc.PeerConnection, index int) *peer {
+	p := &peer{pc: pc, index: index}
+	s.mu.Lock()
+	late := s.peersClosed
+	if !late {
+		s.peers = append(s.peers, p)
+	}
+	s.mu.Unlock()
+	if late {
+		p.abandoned = true
+		_ = pc.Close()
+		return p
+	}
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if !p.required() {
+			// An extra connection whose lane is not open yet: nothing
+			// depends on it, so say nothing, and release one that is gone
+			// for good.
+			if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+				p.abandon()
+			}
+			if state == webrtc.PeerConnectionStateConnected {
+				p.connected.Store(true)
+				p.disconnects.Add(1)
+			}
+			return
+		}
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			recovered := p.connected.Swap(true)
+			p.disconnects.Add(1)
+			switch {
+			case recovered:
+				s.rep.Status("Connection recovered")
+			case index == 0:
+				s.rep.Status("Connected")
+			}
+		case webrtc.PeerConnectionStateDisconnected:
+			if !p.connected.Load() {
+				return
+			}
+			s.rep.Status("Connection interrupted; waiting for it to recover")
+			gen := p.disconnects.Add(1)
+			time.AfterFunc(reconnectGrace, func() {
+				if p.disconnects.Load() == gen && p.required() {
+					s.peerGone(fmt.Errorf("%w: disconnected for %s", ErrConnectionFailed, reconnectGrace))
+				}
+			})
+		case webrtc.PeerConnectionStateFailed:
+			if p.required() {
+				s.peerGone(ErrConnectionFailed)
+			}
+		case webrtc.PeerConnectionStateClosed:
+			if p.required() {
+				s.peerGone(ErrPeerClosed)
+			}
+		}
+	})
+	return p
 }
 
 // finish records the session's terminal error (nil for success) and ends it.
@@ -454,11 +553,11 @@ func (s *session) heartbeat() (stop func()) {
 	return func() { once.Do(func() { close(quit); s.touch() }) }
 }
 
-// gather sets the local description and waits, bounded, for ICE gathering.
-// Candidates found before the bound are still included.
-func (s *session) gather(desc webrtc.SessionDescription) error {
-	gathered := webrtc.GatheringCompletePromise(s.pc)
-	if err := s.pc.SetLocalDescription(desc); err != nil {
+// gather sets the local description on pc and waits, bounded, for ICE
+// gathering. Candidates found before the bound are still included.
+func (s *session) gather(pc *webrtc.PeerConnection, desc webrtc.SessionDescription) error {
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(desc); err != nil {
 		return fmt.Errorf("setting local description: %w", err)
 	}
 	timer := time.NewTimer(gatherTimeout)
@@ -482,10 +581,18 @@ func (s *session) close() {
 		_ = s.sendControl(protocol.Message{T: protocol.TypeError, Reason: publicReason(err)})
 	}
 	s.flushControl()
-	_ = s.pc.Close()
+	s.mu.Lock()
+	s.peersClosed = true
+	peers := append([]*peer(nil), s.peers...)
+	s.mu.Unlock()
+	for _, p := range peers {
+		_ = p.pc.Close()
+	}
 }
 
-// flushControl waits briefly for queued control messages to leave.
+// flushControl waits briefly for queued control messages to be delivered. It
+// stops early once the peer has closed the channel, since pion only counts
+// data as delivered when the peer acknowledges it.
 func (s *session) flushControl() {
 	s.mu.Lock()
 	dc := s.control
@@ -494,8 +601,11 @@ func (s *session) flushControl() {
 		return
 	}
 	deadline := time.Now().Add(flushTimeout)
-	for dc.BufferedAmount() > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	for dc.BufferedAmount() > 0 && dc.ReadyState() == webrtc.DataChannelStateOpen && time.Now().Before(deadline) {
+		if state := s.pc.ConnectionState(); state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
