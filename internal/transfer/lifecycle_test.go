@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -188,4 +189,70 @@ func TestStoreCreateAfterClose(t *testing.T) {
 		t.Fatalf("Create after Close: %v", err)
 	}
 	assertOutput(t, out)
+}
+
+// TestUnansweredExtraConnections checks that a transfer finishes on the
+// primary connection when extra connections never come up.
+func TestUnansweredExtraConnections(t *testing.T) {
+	src, out := t.TempDir(), t.TempDir()
+	contents := map[string][]byte{}
+	for i := range 8 {
+		contents[fmt.Sprintf("f%02d", i)] = randomBytes(1<<20, uint64(i))
+	}
+	plan, err := PlanFiles(writeFiles(t, src, contents))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := memory.Pair()
+	snd := NewSender(plan, SenderOptions{Options: Options{NewPeer: netconfig.Loopback(), Signaler: a}, Lanes: 4})
+	rcv := NewReceiver(ReceiverOptions{Options: Options{NewPeer: netconfig.Loopback(), Signaler: b}, Dir: out, Confirm: acceptAll})
+	rcv.answerDelay = time.Hour // never, in practice; cut short when the session ends
+	errs := make(chan error, 2)
+	go func() { _, err := rcv.Run(context.Background()); errs <- err }()
+	go func() { _, err := snd.Run(context.Background()); errs <- err }()
+	for range 2 {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(testTimeout):
+			t.Fatal("timed out")
+		}
+	}
+	if n := snd.extrasUsed.Load(); n != 0 {
+		t.Fatalf("%d extra connections carried data, want 0", n)
+	}
+	if entries, _ := os.ReadDir(out); len(entries) != len(contents) {
+		t.Fatalf("received %d files, want %d", len(entries), len(contents))
+	}
+}
+
+// TestExtraConnectionsCarryData checks that striping really uses the extra
+// connections.
+func TestExtraConnectionsCarryData(t *testing.T) {
+	src, out := t.TempDir(), t.TempDir()
+	plan, err := PlanFiles(writeFiles(t, src, map[string][]byte{"big": randomBytes(6*protocol.SegmentSize, 7)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := memory.Pair()
+	snd := NewSender(plan, SenderOptions{Options: Options{NewPeer: netconfig.Loopback(), Signaler: a}, Lanes: 4})
+	rcv := NewReceiver(ReceiverOptions{Options: Options{NewPeer: netconfig.Loopback(), Signaler: b}, Dir: out, Confirm: acceptAll})
+	errs := make(chan error, 2)
+	go func() { _, err := rcv.Run(context.Background()); errs <- err }()
+	go func() { _, err := snd.Run(context.Background()); errs <- err }()
+	for range 2 {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(testTimeout):
+			t.Fatal("timed out")
+		}
+	}
+	if n := snd.extrasUsed.Load(); n == 0 {
+		t.Fatal("no extra connection carried data")
+	}
 }

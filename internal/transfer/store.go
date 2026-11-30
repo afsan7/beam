@@ -1,7 +1,6 @@
 package transfer
 
 import (
-	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,6 +28,7 @@ var ErrChecksumMismatch = errors.New("checksum mismatch")
 // errWrite marks local failures to stage or publish a file.
 var errWrite = errors.New("write failed")
 
+// writeBufferSize is how much of a segment is buffered between writes.
 const writeBufferSize = 1 << 20
 
 // Store stages and publishes received files. Every filesystem operation goes
@@ -127,14 +127,7 @@ func (s *Store) Create(e protocol.Entry) (*Partial, error) {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
 		}
-		p := &Partial{
-			store: s,
-			entry: e,
-			name:  name,
-			f:     f,
-			w:     bufio.NewWriterSize(f, writeBufferSize),
-			h:     sha256.New(),
-		}
+		p := &Partial{store: s, entry: e, name: name, f: f}
 		s.open[p] = struct{}{}
 		s.mu.Unlock()
 		return p, nil
@@ -215,47 +208,96 @@ func numbered(rel string, i int) string {
 func filePerm(mode uint32) os.FileMode { return os.FileMode(mode)&0o755 | 0o600 }
 func dirPerm(mode uint32) os.FileMode  { return os.FileMode(mode)&0o755 | 0o700 }
 
-// Partial is a file being received into the staging directory.
+// Partial is a file being received into the staging directory. Its
+// segments may be written concurrently from several lanes.
 type Partial struct {
 	store *Store
 	entry protocol.Entry
 	name  string
+	f     *os.File
 
 	mu     sync.Mutex
-	f      *os.File
-	w      *bufio.Writer
-	h      hash.Hash
-	n      int64
 	closed bool
 }
 
-// Written returns the number of bytes accepted so far.
-func (p *Partial) Written() int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.n
+// Segment starts writing the segment of length bytes at offset.
+func (p *Partial) Segment(offset, length int64) *Segment {
+	return &Segment{p: p, off: offset, length: length, h: sha256.New()}
 }
 
-// Write appends b, which the caller may reuse after Write returns.
-func (p *Partial) Write(b []byte) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return fmt.Errorf("%w: file already closed", errWrite)
+// Segment writes one segment of a Partial, buffering and hashing as it goes.
+// A Segment is used by one goroutine at a time.
+type Segment struct {
+	p       *Partial
+	off     int64
+	length  int64
+	n       int64 // bytes accepted
+	flushed int64 // bytes written to the file
+	buf     []byte
+	h       hash.Hash
+}
+
+// Written returns the number of bytes accepted so far.
+func (s *Segment) Written() int64 { return s.n }
+
+// Write appends b to the segment. The caller may reuse b afterwards.
+func (s *Segment) Write(b []byte) error {
+	if s.n+int64(len(b)) > s.length {
+		return fmt.Errorf("%w: more data than the segment length", protocol.ErrProtocol)
 	}
-	p.h.Write(b)
-	if _, err := p.w.Write(b); err != nil {
-		return fmt.Errorf("%w: %v", errWrite, err)
+	s.h.Write(b)
+	if s.buf == nil {
+		s.buf = make([]byte, 0, min(int64(writeBufferSize), s.length))
 	}
-	p.n += int64(len(b))
+	s.n += int64(len(b))
+	// flush writes at the flushed offset, so the buffer may fill partway
+	// through b.
+	for len(b) > 0 {
+		k := copy(s.buf[len(s.buf):cap(s.buf)], b)
+		s.buf = s.buf[:len(s.buf)+k]
+		b = b[k:]
+		if len(s.buf) == cap(s.buf) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-// Commit flushes and syncs the file, checks it against the sender's SHA-256,
-// applies permissions and modification time, and publishes it without
-// replacing anything. It returns the saved path relative to the output root.
-// On error the staged file is removed.
-func (p *Partial) Commit(wantSHA256 string) (string, error) {
+func (s *Segment) flush() error {
+	if len(s.buf) == 0 {
+		return nil
+	}
+	if _, err := s.p.f.WriteAt(s.buf, s.off+s.flushed); err != nil {
+		return fmt.Errorf("%w: %v", errWrite, err)
+	}
+	s.flushed += int64(len(s.buf))
+	s.buf = s.buf[:0]
+	return nil
+}
+
+// Finish writes any buffered bytes and checks the segment against the
+// sender's SHA-256. The segment must be complete.
+func (s *Segment) Finish(wantSHA256 string) error {
+	if s.n != s.length {
+		return fmt.Errorf("%w: %q segment at %d ended after %d of %d bytes", protocol.ErrProtocol, s.p.entry.Path, s.off, s.n, s.length)
+	}
+	if err := s.flush(); err != nil {
+		return err
+	}
+	s.buf = nil
+	if got := hex.EncodeToString(s.h.Sum(nil)); got != wantSHA256 {
+		return fmt.Errorf("%w for %q at offset %d", ErrChecksumMismatch, s.p.entry.Path, s.off)
+	}
+	return nil
+}
+
+// Commit syncs the file, applies permissions and modification time, and
+// publishes it without replacing anything. Every segment must have finished.
+// It returns the saved path relative to the output root. On error the staged
+// file is removed.
+func (p *Partial) Commit() (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -264,22 +306,15 @@ func (p *Partial) Commit(wantSHA256 string) (string, error) {
 	p.closed = true
 	defer p.store.forget(p)
 
-	err := p.w.Flush()
-	if err == nil {
-		err = p.f.Sync()
-	}
+	err := syncFile(p.f)
 	if cerr := p.f.Close(); err == nil {
 		err = cerr
 	}
+	root := p.store.root
 	if err != nil {
-		_ = p.store.root.Remove(p.name)
+		_ = root.Remove(p.name)
 		return "", fmt.Errorf("%w: %v", errWrite, err)
 	}
-	if got := hex.EncodeToString(p.h.Sum(nil)); got != wantSHA256 {
-		_ = p.store.root.Remove(p.name)
-		return "", fmt.Errorf("%w for %q", ErrChecksumMismatch, p.entry.Path)
-	}
-	root := p.store.root
 	if err := root.Chmod(p.name, filePerm(p.entry.Mode)); err != nil {
 		_ = root.Remove(p.name)
 		return "", fmt.Errorf("%w: setting permissions: %v", errWrite, err)
@@ -296,7 +331,7 @@ func (p *Partial) Commit(wantSHA256 string) (string, error) {
 	return dest, nil
 }
 
-// Abort discards the staged file.
+// Abort discards the staged file. Writes in progress on other lanes fail.
 func (p *Partial) Abort() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

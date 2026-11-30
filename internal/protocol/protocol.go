@@ -2,17 +2,25 @@
 // data channel labels, the JSON control messages, the transfer manifest, and the
 // limits a peer enforces before acting on anything the other side sends.
 //
-// A session runs over one ordered "control" channel and up to MaxLanes ordered
-// "lane-N" channels:
+// A session runs over up to MaxLanes peer connections. The first, set up
+// through the user's signaling, carries the ordered "control" channel and
+// "lane-0"; each extra connection N is negotiated in-band and carries only
+// "lane-N":
 //
 //	both:     hello{v}
 //	sender:   manifest{count,total,entries,last} (one or more pages)
 //	receiver: accept | reject{reason}
-//	sender:   on a lane, per file: begin{id,offset}, binary chunks, end{id,sha256}
-//	receiver: ack{id} after the file is flushed, verified, and published
-//	          (keepalive while a slow flush is in progress)
+//	sender:   peer_offer{conn,sdp} per extra connection; receiver: peer_answer{conn,sdp}
+//	sender:   on any lane, per file segment: begin{id,offset}, binary chunks,
+//	          end{id,offset,sha256}
+//	receiver: ack{id} once every segment of the file is verified, its data has
+//	          been synced to storage, and it has been published under its
+//	          final name (keepalive while a slow sync is in progress)
 //	sender:   done, once every file is acknowledged
 //	either:   error{reason} aborts the session
+//
+// Files are split into SegmentSize segments so one large file can use several
+// connections at once.
 package protocol
 
 import (
@@ -25,7 +33,7 @@ import (
 )
 
 // Version is the wire protocol version. Peers must match exactly.
-const Version = 2
+const Version = 3
 
 // Channel labels.
 const (
@@ -35,10 +43,14 @@ const (
 
 // Limits. Receivers reject peer input that exceeds them.
 const (
-	// MaxLanes bounds the number of concurrent file channels.
-	MaxLanes = 16
+	// MaxLanes bounds the number of lanes, which is also the number of peer
+	// connections: lane N travels on connection N.
+	MaxLanes = 8
 	// ChunkSize is the payload size of each binary data message.
 	ChunkSize = 64 << 10
+	// SegmentSize is the unit a file is split into; each segment is sent on
+	// one lane and verified on its own. The last segment may be shorter.
+	SegmentSize = 32 << 20
 	// MaxTextMessage bounds any text (JSON) message on any channel.
 	MaxTextMessage = 64 << 10
 	// manifestPageBudget is the target encoded size of one manifest page,
@@ -70,6 +82,9 @@ const (
 	TypeAck      Type = "ack"
 	TypeDone     Type = "done"
 	TypeError    Type = "error"
+	// TypePeerOffer and TypePeerAnswer negotiate extra connections in-band.
+	TypePeerOffer  Type = "peer_offer"
+	TypePeerAnswer Type = "peer_answer"
 	// TypeKeepalive tells the peer that a slow local step, such as syncing a
 	// large file to disk, is still in progress. It carries no other meaning.
 	TypeKeepalive Type = "keepalive"
@@ -93,6 +108,10 @@ type Message struct {
 	ID     int    `json:"id,omitempty"`
 	Offset int64  `json:"offset,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
+
+	// peer_offer, peer_answer
+	Conn int    `json:"conn,omitempty"`
+	SDP  string `json:"sdp,omitempty"`
 
 	// reject, error
 	Reason string `json:"reason,omitempty"`
@@ -179,6 +198,13 @@ func Decode(data []byte) (Message, error) {
 		if m.T == TypeEnd && !isHexSHA256(m.SHA256) {
 			return m, protocolErrorf("end for id %d has malformed sha256", m.ID)
 		}
+	case TypePeerOffer, TypePeerAnswer:
+		if m.Conn < 1 || m.Conn >= MaxLanes {
+			return m, protocolErrorf("%s for connection %d out of range", m.T, m.Conn)
+		}
+		if m.SDP == "" {
+			return m, protocolErrorf("%s without a session description", m.T)
+		}
 	case TypeReject, TypeError:
 		if len(m.Reason) > MaxReasonLen {
 			m.Reason = m.Reason[:MaxReasonLen]
@@ -231,6 +257,29 @@ func isBidiControl(r rune) bool {
 		return true
 	}
 	return false
+}
+
+// Segments returns how many segments a file of the given size is sent in.
+// An empty file is one empty segment.
+func Segments(size int64) int {
+	if size <= 0 {
+		return 1
+	}
+	return int((size + SegmentSize - 1) / SegmentSize)
+}
+
+// SegmentLen returns the length of the segment of a size-byte file that
+// starts at offset.
+func SegmentLen(size, offset int64) int64 {
+	return min(SegmentSize, size-offset)
+}
+
+// ValidSegment reports whether offset starts a segment of a size-byte file.
+func ValidSegment(size, offset int64) bool {
+	if offset%SegmentSize != 0 {
+		return false
+	}
+	return offset < size || (size == 0 && offset == 0)
 }
 
 // LaneLabel returns the data channel label for lane i.
