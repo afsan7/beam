@@ -1,175 +1,359 @@
+// Command beam sends files directly between two computers over WebRTC.
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
 
-	"github.com/afsan7/beam/session/receive"
-	"github.com/afsan7/beam/session/send"
+	"github.com/afsan7/beam/internal/lineinput"
+	"github.com/afsan7/beam/internal/netconfig"
+	"github.com/afsan7/beam/internal/protocol"
+	"github.com/afsan7/beam/internal/signaling/manual"
+	"github.com/afsan7/beam/internal/transfer"
+	"github.com/afsan7/beam/internal/ui"
+	"golang.org/x/term"
 )
 
-type usageError struct {
-	err error
-}
+// version is set at build time with -ldflags "-X main.version=v1.2.3".
+var version string
 
-func (e usageError) Error() string {
-	return e.err.Error()
-}
+// Exit codes.
+const (
+	exitOK          = 0
+	exitFailure     = 1
+	exitUsage       = 2
+	exitDeclined    = 3
+	exitInterrupted = 130
+)
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "beam: %v\n\n", err)
-		var uerr usageError
-		if errors.As(err, &uerr) {
-			printUsage(os.Stderr)
-		}
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop() // a second interrupt terminates immediately
+	}()
+	env := &env{
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		tty:    term.IsTerminal(int(os.Stderr.Fd())),
+	}
+	code := env.run(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
+}
+
+// env holds the process's streams so the CLI can be tested in-process.
+type env struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	tty            bool
+	// newPeer overrides network configuration (tests use loopback).
+	newPeer transfer.PeerFactory
+}
+
+// errUsageShown exits with the usage status after usage was already printed.
+var errUsageShown = errors.New("usage shown")
+
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
+
+func (e *env) run(ctx context.Context, args []string) int {
+	err := e.dispatch(ctx, args)
+	if err == nil {
+		return exitOK
+	}
+	var uerr usageError
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return exitOK
+	case errors.Is(err, errUsageShown):
+		return exitUsage
+	case errors.As(err, &uerr):
+		fmt.Fprintf(e.stderr, "beam: %v\nRun 'beam help' for usage.\n", err)
+		return exitUsage
+	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+		fmt.Fprintln(e.stderr, "beam: interrupted")
+		return exitInterrupted
+	case errors.Is(err, transfer.ErrRejected):
+		fmt.Fprintf(e.stderr, "beam: %v\n", err)
+		return exitDeclined
+	default:
+		fmt.Fprintf(e.stderr, "beam: %v\n", err)
+		return exitFailure
 	}
 }
 
-func run(args []string) error {
+func (e *env) dispatch(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		printUsage(os.Stdout)
-		return nil
+		printUsage(e.stderr)
+		return errUsageShown
 	}
-
 	switch args[0] {
 	case "help", "-h", "--help":
-		printUsage(os.Stdout)
+		printUsage(e.stdout)
+		return nil
+	case "version", "--version", "-v":
+		fmt.Fprintf(e.stdout, "beam %s (protocol %d)\n", versionString(), protocol.Version)
 		return nil
 	case "send":
-		return runSend(args[1:])
-	case "receive":
-		return runReceive(args[1:])
-	default:
-		return usageError{err: fmt.Errorf("unknown command %q", args[0])}
+		return e.send(ctx, args[1:])
+	case "receive", "recv":
+		return e.receive(ctx, args[1:])
+	}
+	return usagef("unknown command %q", args[0])
+}
+
+func versionString() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
+// common holds flags shared by send and receive.
+type common struct {
+	json           bool
+	quiet          bool
+	noSTUN         bool
+	stun           stringList
+	connectTimeout time.Duration
+	idleTimeout    time.Duration
+}
+
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
+func (c *common) register(fs *flag.FlagSet) {
+	fs.BoolVar(&c.json, "json", false, "write newline-delimited JSON events to stdout")
+	fs.BoolVar(&c.quiet, "quiet", false, "print only errors")
+	fs.BoolVar(&c.quiet, "q", false, "shorthand for --quiet")
+	fs.BoolVar(&c.noSTUN, "no-stun", false, "use only local network addresses (no STUN server)")
+	fs.Var(&c.stun, "stun", "STUN server URL (repeatable; default "+netconfig.DefaultSTUN+")")
+	fs.DurationVar(&c.connectTimeout, "connect-timeout", transfer.DefaultConnectTimeout, "how long to wait for the connection after the codes are exchanged")
+	fs.DurationVar(&c.idleTimeout, "idle-timeout", transfer.DefaultIdleTimeout, "fail if no data moves for this long")
+}
+
+func (c *common) mode(tty bool) ui.Mode {
+	switch {
+	case c.json:
+		return ui.JSON
+	case c.quiet:
+		return ui.Quiet
+	case tty:
+		return ui.Live
+	}
+	return ui.Plain
+}
+
+func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) transfer.Options {
+	newPeer := e.newPeer
+	if newPeer == nil {
+		newPeer = netconfig.Config{STUN: c.stun, NoSTUN: c.noSTUN}.PeerFactory()
+	}
+	return transfer.Options{
+		NewPeer:        newPeer,
+		Signaler:       sig,
+		Reporter:       rep,
+		ConnectTimeout: c.connectTimeout,
+		IdleTimeout:    c.idleTimeout,
 	}
 }
 
-func runSend(args []string) error {
-	sendFlags := flag.NewFlagSet("send", flag.ContinueOnError)
-	sendFlags.SetOutput(os.Stderr)
-	sendFlags.Usage = func() {
-		printSendUsage(sendFlags.Output())
+func (e *env) signaler(c *common, in *lineinput.Reader, rep ui.Reporter, peer string) *manual.Signaler {
+	sig := &manual.Signaler{Input: in, Out: e.stdout, Prompt: e.stderr, Peer: peer}
+	if c.quiet {
+		sig.Prompt = io.Discard
 	}
-
-	if err := sendFlags.Parse(args); err != nil {
-		return usageError{err: err}
+	if c.json {
+		kind := "offer"
+		if peer == "sender" {
+			kind = "reply"
+		}
+		sig.Emit = func(encoded string) error { return rep.Signal(kind, encoded) }
 	}
+	return sig
+}
 
-	paths, err := validateSendPaths(sendFlags.Args())
+func (e *env) send(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	var c common
+	c.register(fs)
+	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("files to send at once (1-%d)", protocol.MaxLanes))
+	fs.Usage = func() {
+		printCommandUsage(fs, "send [flags] <file>...", "Send files. Prints an offer for the receiver, then waits for its reply.")
+	}
+	paths, err := parseInterspersed(fs, args)
 	if err != nil {
-		return usageError{err: err}
+		return err
 	}
-
-	session := send.NewSession(len(paths))
-	return session.SetupConnection(paths)
-}
-
-func runReceive(args []string) error {
-	receiveFlags := flag.NewFlagSet("receive", flag.ContinueOnError)
-	receiveFlags.SetOutput(os.Stderr)
-
-	outDir := receiveFlags.String("out", "./downloads", "directory to write received files into")
-	receiveFlags.Usage = func() {
-		printReceiveUsage(receiveFlags.Output())
+	if len(paths) == 0 {
+		return usagef("send: no files given")
 	}
-
-	if err := receiveFlags.Parse(args); err != nil {
-		return usageError{err: err}
+	if *lanes < 1 || *lanes > protocol.MaxLanes {
+		return usagef("send: --parallel must be between 1 and %d", protocol.MaxLanes)
 	}
-	if len(receiveFlags.Args()) > 0 {
-		return usageError{err: fmt.Errorf("unexpected extra arguments: %v", receiveFlags.Args())}
-	}
-
-	resolvedDir, err := validateReceiveDir(*outDir)
+	plan, err := transfer.PlanFiles(paths)
 	if err != nil {
-		return usageError{err: err}
+		return usagef("send: %v", err)
 	}
 
-	session := receive.NewSession(resolvedDir)
-	return session.SetupConnection()
+	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
+	in := lineinput.New(e.stdin)
+	sender := transfer.NewSender(plan, transfer.SenderOptions{
+		Options: e.options(&c, rep, e.signaler(&c, in, rep, "receiver")),
+		Lanes:   *lanes,
+	})
+	res, err := sender.Run(ctx)
+	rep.Finish(res, err)
+	return err
 }
 
-func validateSendPaths(args []string) ([]string, error) {
-	if len(args) == 0 {
-		return nil, errors.New("no files provided")
+func (e *env) receive(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("receive", flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	var c common
+	c.register(fs)
+	out := fs.String("out", ".", "directory to save files in")
+	fs.StringVar(out, "o", ".", "shorthand for --out")
+	yes := fs.Bool("yes", false, "accept the transfer without asking")
+	fs.BoolVar(yes, "y", false, "shorthand for --yes")
+	fs.Usage = func() {
+		printCommandUsage(fs, "receive [flags]", "Receive files. Reads the sender's offer, prints a reply for the sender, and asks before saving anything.")
+	}
+	rest, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return usagef("receive: unexpected argument %q", rest[0])
+	}
+	if *out == "" {
+		return usagef("receive: --out cannot be empty")
+	}
+	if info, err := os.Stat(*out); err == nil && !info.IsDir() {
+		return usagef("receive: %s is not a directory", *out)
 	}
 
-	paths := make([]string, 0, len(args))
-	for _, path := range args {
-		info, err := os.Stat(path)
+	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
+	in := lineinput.New(e.stdin)
+	confirm := func(ctx context.Context, m protocol.Manifest) (bool, error) {
+		if *yes {
+			return true, nil
+		}
+		return askConsent(ctx, e.stderr, in, m)
+	}
+	receiver := transfer.NewReceiver(transfer.ReceiverOptions{
+		Options: e.options(&c, rep, e.signaler(&c, in, rep, "sender")),
+		Dir:     *out,
+		Confirm: confirm,
+	})
+	res, err := receiver.Run(ctx)
+	rep.Finish(res, err)
+	return err
+}
+
+// maxListed bounds how many manifest entries the consent prompt lists.
+const maxListed = 10
+
+func askConsent(ctx context.Context, w io.Writer, in *lineinput.Reader, m protocol.Manifest) (bool, error) {
+	fmt.Fprintf(w, "\nIncoming: %s\n", ui.Summary(m))
+	shown := 0
+	for _, e := range m.Entries {
+		if e.Dir {
+			continue
+		}
+		if shown == maxListed {
+			fmt.Fprintf(w, "  … and %s more\n", ui.Plural(m.Files()-shown, "file"))
+			break
+		}
+		fmt.Fprintf(w, "  %-40s %10s\n", protocol.SanitizeText(e.Path), ui.FormatBytes(e.Size))
+		shown++
+	}
+	// An explicit answer is required: an empty line is usually a stray Enter
+	// left over from pasting the offer, not a decision.
+	for {
+		fmt.Fprint(w, "Accept? [y/n]: ")
+		line, err := in.ReadLine(ctx)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("file does not exist: %s", path)
+			if errors.Is(err, io.EOF) {
+				fmt.Fprintln(w)
+				return false, nil
 			}
-			return nil, fmt.Errorf("checking %s: %w", path, err)
+			return false, err
 		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("directories are not supported yet: %s", path)
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			return true, nil
+		case "n", "no":
+			return false, nil
 		}
-
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			return nil, fmt.Errorf("resolving %s: %w", path, err)
-		}
-		paths = append(paths, absPath)
 	}
-
-	return paths, nil
 }
 
-func validateReceiveDir(dir string) (string, error) {
-	if dir == "" {
-		return "", errors.New("output directory cannot be empty")
+// parseInterspersed parses flags that may appear before, between, or after
+// positional arguments. Everything after "--" is positional.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, usageError{err.Error()}
+		}
+		rest := fs.Args()
+		// Parse consumes a "--" terminator; everything after it is positional.
+		if consumed := len(args) - len(rest); consumed > 0 && args[consumed-1] == "--" {
+			return append(positional, rest...), nil
+		}
+		if len(rest) == 0 {
+			break
+		}
+		positional = append(positional, rest[0])
+		args = rest[1:]
 	}
-
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", fmt.Errorf("resolving output directory %s: %w", dir, err)
-	}
-
-	info, err := os.Stat(absDir)
-	if err == nil && !info.IsDir() {
-		return "", fmt.Errorf("output path is not a directory: %s", absDir)
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("checking output directory %s: %w", absDir, err)
-	}
-
-	return absDir, nil
+	return positional, nil
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "beam transfers files peer-to-peer over WebRTC with manual SDP exchange.")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  beam send <file> [file...]")
-	fmt.Fprintln(w, "  beam receive [--out <dir>]")
-	fmt.Fprintln(w, "  beam help")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Examples:")
-	fmt.Fprintln(w, "  beam send notes.txt photo.jpg")
-	fmt.Fprintln(w, "  beam receive --out ./downloads")
+	fmt.Fprint(w, `beam sends files directly between two computers.
+
+Usage:
+  beam send [flags] <file>...    send files
+  beam receive [flags]           receive files into the current directory
+  beam version                   print the version
+  beam help                      show this help
+
+The sender prints an offer; paste it into the receiver. The receiver prints a
+reply; paste it back into the sender. Files move peer-to-peer, encrypted, and
+are checked with SHA-256 before they are saved. Existing files are never
+overwritten.
+
+Run 'beam send -h' or 'beam receive -h' for flags.
+`)
 }
 
-func printSendUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  beam send <file> [file...]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Description:")
-	fmt.Fprintln(w, "  Starts the sender flow, prints an encoded SDP offer, and waits for the receiver's SDP answer.")
-}
-
-func printReceiveUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  beam receive [--out <dir>]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Description:")
-	fmt.Fprintln(w, "  Starts the receiver flow, reads the sender's SDP offer from stdin, and writes received files to the output directory.")
+func printCommandUsage(fs *flag.FlagSet, usage, desc string) {
+	w := fs.Output()
+	fmt.Fprintf(w, "Usage: beam %s\n\n%s\n\nFlags:\n", usage, desc)
+	fs.PrintDefaults()
 }

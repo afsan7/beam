@@ -1,9 +1,9 @@
-package lib
+package manual
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -12,7 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pion/webrtc/v3"
+	"github.com/afsan7/beam/internal/lineinput"
+	"github.com/pion/webrtc/v4"
 )
 
 func gzipBase64(t *testing.T, data []byte) string {
@@ -150,86 +151,58 @@ func TestEncodeRejectsOversizedInputs(t *testing.T) {
 	}
 }
 
-func TestReadSDPHandlesEOFAndFinalLine(t *testing.T) {
-	for _, input := range []string{"", " \t\r\n  "} {
-		got, err := ReadSDP(bufio.NewReader(strings.NewReader(input)))
-		if got != "" || !errors.Is(err, io.EOF) {
-			t.Fatalf("ReadSDP(%q) = %q, %v; want empty, EOF", input, got, err)
-		}
-	}
-
-	got, err := ReadSDP(bufio.NewReader(strings.NewReader("  answer  ")))
-	if err != nil || got != "answer" {
-		t.Fatalf("final unterminated line = %q, %v; want answer, nil", got, err)
-	}
-}
-
-type failingReader struct{ err error }
-
-func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
-
-type terminalWhitespaceReader struct{ reads int }
-
-func (r *terminalWhitespaceReader) Read(p []byte) (int, error) {
-	r.reads++
-	if r.reads > 1 {
-		panic("reader called again after terminal whitespace EOF")
-	}
-	return copy(p, " \t"), io.EOF
-}
-
-func TestReadSDPWhitespaceEOFReturnsImmediately(t *testing.T) {
-	reader := &terminalWhitespaceReader{}
-	got, err := ReadSDP(bufio.NewReader(reader))
-	if got != "" || !errors.Is(err, io.EOF) {
-		t.Fatalf("ReadSDP whitespace EOF = %q, %v; want empty, EOF", got, err)
-	}
-	if reader.reads != 1 {
-		t.Fatalf("reader was called %d times, want once", reader.reads)
-	}
-}
-
-func TestReadSDPPropagatesReaderError(t *testing.T) {
-	want := errors.New("input failed")
-	_, err := ReadSDP(bufio.NewReader(failingReader{err: want}))
-	if !errors.Is(err, want) {
-		t.Fatalf("ReadSDP error = %v; want wrapped %v", err, want)
-	}
-}
-
-func TestReadSDPRejectsOversizedLine(t *testing.T) {
-	reader := bufio.NewReader(strings.NewReader(strings.Repeat("a", MaxEncodedSDPSize+1) + "\nvalid"))
-	_, err := ReadSDP(reader)
-	if err == nil || !strings.Contains(err.Error(), "SDP input line exceeds") {
-		t.Fatalf("ReadSDP oversized line error = %v, want line size limit", err)
-	}
-	// The caller must stop after this error instead of treating the remainder as
-	// another prompt response.
-}
-
-func TestReadSDPAcceptsExactLineLimit(t *testing.T) {
-	line := strings.Repeat("a", MaxEncodedSDPSize)
-	got, err := ReadSDP(bufio.NewReader(strings.NewReader(line)))
-	if err != nil {
-		t.Fatalf("ReadSDP exact line limit: %v", err)
-	}
-	if len(got) != MaxEncodedSDPSize {
-		t.Fatalf("ReadSDP returned %d bytes, want %d", len(got), MaxEncodedSDPSize)
-	}
-}
-
-func TestSDPPromptRetriesMalformedLine(t *testing.T) {
-	want := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: "v=0\r\n"}
-	encoded, err := Encode(want)
-	if err != nil {
+func TestSignalerSendWritesOneLine(t *testing.T) {
+	var out, prompt bytes.Buffer
+	s := &Signaler{Out: &out, Prompt: &prompt, Peer: "receiver"}
+	desc := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "v=0\r\n"}
+	if err := s.Send(context.Background(), desc); err != nil {
 		t.Fatal(err)
 	}
-	reader := bufio.NewReader(strings.NewReader("not-sdp\n" + encoded + "\n"))
-	got, err := SDPPrompt(reader)
-	if err != nil {
-		t.Fatalf("SDPPrompt: %v", err)
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stdout has %d lines, want exactly the encoded offer: %q", len(lines), out.String())
 	}
-	if got != want {
-		t.Fatalf("SDPPrompt got %#v, want %#v", got, want)
+	var got webrtc.SessionDescription
+	if err := Decode(lines[0], &got); err != nil || got != desc {
+		t.Fatalf("stdout line decodes to %#v, %v", got, err)
+	}
+	if !strings.Contains(prompt.String(), "receiver") {
+		t.Fatalf("prompt does not name the peer: %q", prompt.String())
+	}
+}
+
+func TestSignalerReceiveRetriesBadAndWrongTypeLines(t *testing.T) {
+	answer := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: "v=0\r\n"}
+	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "v=0\r\n"}
+	encAnswer, _ := Encode(answer)
+	encOffer, _ := Encode(offer)
+	var prompt bytes.Buffer
+	s := &Signaler{
+		Input:  lineinput.New(strings.NewReader("\n  \nnot-sdp\n" + encOffer + "\n  " + encAnswer + "  \n")),
+		Prompt: &prompt,
+		Peer:   "receiver",
+	}
+	got, err := s.Receive(context.Background())
+	if err != nil || got != answer {
+		t.Fatalf("Receive = %#v, %v", got, err)
+	}
+	if c := strings.Count(prompt.String(), "Paste it again"); c != 2 {
+		t.Fatalf("reprompted %d times, want 2: %q", c, prompt.String())
+	}
+}
+
+func TestSignalerReceiveEOFAndCancel(t *testing.T) {
+	s := &Signaler{Input: lineinput.New(strings.NewReader("garbage\n")), Prompt: io.Discard, Peer: "sender"}
+	if _, err := s.Receive(context.Background()); err == nil || !strings.Contains(err.Error(), "input closed") {
+		t.Fatalf("EOF error = %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	s = &Signaler{Input: lineinput.New(pr), Prompt: io.Discard, Peer: "sender"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Receive(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Receive = %v", err)
 	}
 }
