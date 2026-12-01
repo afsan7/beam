@@ -182,7 +182,7 @@ func TestStoreCreateAfterClose(t *testing.T) {
 	if err := s.Prepare(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Close(); err != nil {
+	if err := s.Close(false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Create(protocol.Entry{Path: "a"}, "a"); !errors.Is(err, errWrite) {

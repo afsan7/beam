@@ -495,6 +495,7 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	fs.StringVar(out, "o", ".", "shorthand for --out")
 	yes := fs.Bool("yes", false, "accept the transfer without asking")
 	fs.BoolVar(yes, "y", false, "shorthand for --yes")
+	noResume := fs.Bool("no-resume", false, "start over instead of continuing an interrupted transfer, and keep nothing if this one fails")
 	fs.Usage = func() {
 		printCommandUsage(fs, "receive [flags] [code]", "Receive files. With a code from the sender, pairs through the pairing server; without one,\nreads the sender's pasted offer and prints a reply to paste back. Asks before saving anything.")
 	}
@@ -552,7 +553,7 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	} else {
 		sig = e.signaler(&c, in, rep, "sender")
 	}
-	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: e.options(&c, l, rep, sig), Dir: *out, Confirm: confirm})
+	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: e.options(&c, l, rep, sig), Dir: *out, Confirm: confirm, NoResume: *noResume})
 	res, err := receiver.Run(ctx)
 	rep.Finish(res, err)
 	return err

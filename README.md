@@ -105,8 +105,38 @@ another.
   as `report-1.pdf`. If `photos/` exists, the incoming folder becomes
   `photos-1/`.
 - Files are written to a hidden `.beam` folder first, and appear under their
-  real names only once verified. If a transfer fails or is cancelled, incomplete
-  files are removed.
+  real names only once verified.
+
+### Resuming
+
+If a transfer is interrupted (the connection drops, a laptop sleeps, someone
+presses Ctrl-C), the receiver keeps what it already verified and says how much:
+
+```
+Kept 12.4 GiB already received. Send the same files again within 7 days to resume (receive with --no-resume to start over).
+```
+
+Run the same `beam send` again to the same folder and it continues where it
+stopped, saving into the same folders as before:
+
+- **Nothing kept is trusted blindly.** The receiver re-reads every piece it
+  kept and sends its SHA-256; the sender compares it with its own files. Only
+  exact matches are skipped. A piece damaged on disk, or a file changed since
+  the first attempt, is simply sent again.
+- **Same files only.** Resuming happens when the same files (same names,
+  sizes and modification times) go to the same folder.
+- **Your edits are safe.** A file you edited after the first attempt saved it
+  is never overwritten; the sender's version is saved next to it as
+  `name-1.ext`.
+- **Clearing up.** Kept pieces are deleted after 7 days, or as soon as the
+  transfer completes. `beam receive --no-resume` starts over and keeps nothing
+  if that attempt fails.
+- **When pieces aren't kept.** After a protocol violation, a checksum failure,
+  or a disk error, that attempt's new pieces are not kept (anything kept
+  earlier still is).
+- **Two receivers at once.** If the same files are being received into the
+  same folder by another `beam receive` that is still running, the second one
+  starts fresh and leaves the first one's pieces alone.
 
 ## Running a pairing server
 
@@ -272,6 +302,7 @@ Flags for `send` and `receive`:
 | `--parallel` (send) | `4` | connections to use at once (1–8) |
 | `--out`, `-o` (receive) | `.` | folder to save into |
 | `--yes`, `-y` (receive) | off | accept without asking |
+| `--no-resume` (receive) | off | start over instead of continuing an interrupted transfer |
 | `--json` | off | JSON events on stdout |
 | `--quiet`, `-q` | off | print only errors |
 | `--connect-timeout` | `30s` | how long to wait for the connection once both sides are ready |
@@ -292,13 +323,19 @@ Flags for `send` and `receive`:
    once, and each segment is checked against its SHA-256 on arrival.
 5. Each file is synced to disk and given its final name, then acknowledged. The
    sender reports success only when every file has been acknowledged.
+6. If the transfer stops early, the receiver keeps what it verified. The next
+   attempt with the same files offers those pieces' hashes, and the sender
+   skips the ones that match.
 
 Both sides must run the same protocol version; `beam version` shows it. A
 mismatch is reported plainly instead of failing midway.
 
 ## Limitations
 
-- **No resume.** An interrupted transfer starts again from the beginning.
+- **A receiver killed outright on its first attempt keeps nothing to resume.**
+  Progress is recorded when a transfer stops normally (a dropped connection,
+  Ctrl-C, an error). After that, even a crash during a later attempt keeps
+  what was recorded. Leftover pieces are deleted after 7 days.
 - **No failover between connections.** If one of the parallel connections
   breaks after it has carried data, the transfer stops. All the connections
   follow the same network path, so they usually fail together anyway.

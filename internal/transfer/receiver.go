@@ -21,6 +21,9 @@ type ReceiverOptions struct {
 	Dir string
 	// Confirm decides whether to accept the offered manifest. Required.
 	Confirm func(ctx context.Context, m protocol.Manifest) (bool, error)
+	// NoResume neither continues an earlier attempt nor keeps anything from
+	// this one if it fails.
+	NoResume bool
 }
 
 // Receiver accepts one transfer into a directory.
@@ -38,10 +41,12 @@ func NewReceiver(opts ReceiverOptions) *Receiver {
 
 // rxFile tracks the segments of one file being received.
 type rxFile struct {
-	partial  *Partial
-	started  map[int64]bool
-	finished int
-	total    int
+	partial   *Partial
+	started   map[int64]bool
+	done      map[int64]bool // verified segments, kept if the transfer fails
+	finished  int
+	total     int
+	committed bool
 }
 
 type receiverRun struct {
@@ -53,18 +58,29 @@ type receiverRun struct {
 	// accepted is read on every lane message, so it is atomic.
 	accepted atomic.Bool
 
-	stateMu   sync.Mutex
-	manifest  protocol.Manifest
-	lanes     map[int]bool
-	conns     map[int]bool
-	rx        map[int]*rxFile
-	saved     []string
-	files     int
-	fileCount int
+	stateMu    sync.Mutex
+	manifest   protocol.Manifest
+	lanes      map[int]bool
+	conns      map[int]bool
+	rx         map[int]*rxFile
+	savedPaths []string
+	files      int
+	fileCount  int
 
 	connWG      sync.WaitGroup
 	completed   chan struct{}
 	answerDelay time.Duration
+
+	noResume bool
+	// prior is the state claimed from an earlier attempt, if any, and
+	// offered the files of it that still checked out (nil until checked).
+	prior   *resumeState
+	offered map[int]bool
+	// savedByID records where each saved file went, for resuming.
+	savedByID map[int]string
+	// ready is closed once any resume skips are applied; lanes wait for it,
+	// since data and the control channel are not ordered with each other.
+	ready chan struct{}
 
 	// folders maps each incoming top-level folder to the name it is saved
 	// under. Written by drive before accept, read-only afterwards.
@@ -100,6 +116,9 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 		conns:       map[int]bool{},
 		rx:          map[int]*rxFile{},
 		completed:   make(chan struct{}),
+		noResume:    rcv.opts.NoResume,
+		savedByID:   map[int]string{},
+		ready:       make(chan struct{}),
 	}
 
 	var driver sync.WaitGroup
@@ -110,11 +129,13 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	s.close()
 	driver.Wait()
 	r.connWG.Wait()
+	keep := false
 	if s.err != nil {
-		// Leave nothing behind for a failed transfer but files it saved.
+		keep = r.keepForResume()
+		// Empty folders go either way; a resume recreates what it needs.
 		r.store.RemoveEmptyFolders(r.reserved())
 	}
-	_ = r.store.Close()
+	_ = r.store.Close(keep)
 
 	if s.err != nil {
 		return Result{}, s.err
@@ -125,7 +146,7 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 		Files:    r.files,
 		Bytes:    r.manifest.Total,
 		Duration: time.Since(r.start),
-		Saved:    append([]string(nil), r.saved...),
+		Saved:    append([]string(nil), r.savedPaths...),
 	}, nil
 }
 
@@ -251,7 +272,18 @@ func (r *receiverRun) drive() error {
 	if err := r.store.Prepare(); err != nil {
 		return err
 	}
-	notices, err := r.placeFolders(manifest)
+	prior, err := r.store.BeginSession(manifestKey(manifest), !r.noResume)
+	if err != nil {
+		return err
+	}
+	if r.store.lockErr != nil && !r.noResume {
+		r.rep.Notice("Resuming is not available in this folder: its file system does not support file locks")
+	}
+	r.stateMu.Lock()
+	r.manifest = manifest // for keepForResume, should this attempt fail early
+	r.prior = prior
+	r.stateMu.Unlock()
+	notices, err := r.placeFolders(manifest, prior)
 	if err != nil {
 		return err
 	}
@@ -261,6 +293,19 @@ func (r *receiverRun) drive() error {
 				return err
 			}
 		}
+	}
+
+	var offers []protocol.ResumeOffer
+	if prior != nil {
+		r.rep.Status(fmt.Sprintf("Checking %s kept from an earlier attempt", formatBytes(keptBytes(manifest, prior))))
+		offers = r.buildOffers(manifest, prior)
+		offered := make(map[int]bool, len(offers))
+		for _, o := range offers {
+			offered[o.ID] = true
+		}
+		r.stateMu.Lock()
+		r.offered = offered
+		r.stateMu.Unlock()
 	}
 
 	r.stateMu.Lock()
@@ -275,10 +320,30 @@ func (r *receiverRun) drive() error {
 	}
 	r.touch()
 	r.transferring.Store(true)
+	if len(offers) > 0 {
+		pages, err := protocol.ResumePages(offers)
+		if err != nil {
+			return err
+		}
+		for _, p := range pages {
+			if err := r.sendControl(p); err != nil {
+				return err
+			}
+		}
+	}
 	if err := r.sendControl(protocol.Message{T: protocol.TypeAccept}); err != nil {
 		return err
 	}
-	if r.fileCount == 0 {
+	if len(offers) > 0 {
+		if err := r.resume(manifest, prior, offers); err != nil {
+			return err
+		}
+	}
+	close(r.ready)
+	r.stateMu.Lock()
+	allDone := r.files == r.fileCount
+	r.stateMu.Unlock()
+	if allDone {
 		r.markComplete()
 	}
 
@@ -384,8 +449,12 @@ func (r *receiverRun) awaitDone() error {
 	}
 }
 
+// markComplete records that every file is received. It may be called more
+// than once.
 func (r *receiverRun) markComplete() {
-	r.complete.Store(true)
+	if r.complete.Swap(true) {
+		return
+	}
 	r.transferring.Store(false)
 	close(r.completed)
 }
@@ -414,10 +483,17 @@ func (in *inbound) onMessage(msg webrtc.DataChannelMessage) {
 		in.opened = true
 		in.peer.markOpened()
 	}
+	if !r.accepted.Load() {
+		r.finish(fmt.Errorf("%w: file data before the transfer was accepted", protocol.ErrProtocol))
+		return
+	}
+	select {
+	case <-r.ready:
+	case <-r.done:
+		return
+	}
 	if err := in.handle(msg); err != nil {
-		if in.file != nil {
-			in.file.partial.Abort()
-		}
+		// Leave the part file to Store.Close: kept for resuming, or removed.
 		r.finish(err)
 	}
 }
@@ -481,15 +557,18 @@ func (in *inbound) begin(m protocol.Message) error {
 		}
 		r.stateMu.Lock()
 		if f = r.rx[m.ID]; f == nil {
-			f = &rxFile{partial: p, started: map[int64]bool{}, total: protocol.Segments(e.Size)}
+			f = &rxFile{partial: p, started: map[int64]bool{}, done: map[int64]bool{}, total: protocol.Segments(e.Size)}
 			r.rx[m.ID] = f
 			p = nil
 		}
 		r.stateMu.Unlock()
-		if p != nil {
-			p.Abort()
-		} else {
+		switch {
+		case p == nil:
 			r.rep.FileStart(e)
+		case r.store.session != "":
+			p.detach() // the same part file another lane is using: just close ours
+		default:
+			p.Abort()
 		}
 	}
 
@@ -514,16 +593,23 @@ func (in *inbound) end(m protocol.Message) error {
 		return err
 	}
 	e, f := in.entry, in.file
+	offset := in.seg.off
 	in.seg, in.file = nil, nil
 
 	r.stateMu.Lock()
+	f.done[offset] = true
 	f.finished++
 	whole := f.finished == f.total
 	r.stateMu.Unlock()
 	if !whole {
 		return nil
 	}
+	return r.commit(e, f, true)
+}
 
+// commit syncs and publishes a file whose segments are all verified, records
+// it, and acknowledges it if ack is set.
+func (r *receiverRun) commit(e protocol.Entry, f *rxFile, ack bool) error {
 	// Syncing a large file can take a while; keep both sides' idle
 	// watchdogs informed.
 	stop := r.heartbeat()
@@ -532,19 +618,29 @@ func (in *inbound) end(m protocol.Message) error {
 	if err != nil {
 		return err
 	}
-
 	r.stateMu.Lock()
-	r.saved = append(r.saved, dest)
+	f.committed = true
+	r.stateMu.Unlock()
+	return r.saved(e, dest, ack)
+}
+
+// saved records a file as received at dest and, if ack is set, tells the
+// sender. The transfer is marked complete before the last ack, so the
+// sender's done (which can only follow it) always finds it complete.
+func (r *receiverRun) saved(e protocol.Entry, dest string, ack bool) error {
+	r.stateMu.Lock()
+	r.savedPaths = append(r.savedPaths, dest)
+	r.savedByID[e.ID] = dest
 	r.files++
 	last := r.files == r.fileCount
 	r.stateMu.Unlock()
-	// Mark completion before the final ack, so the sender's done (which can
-	// only follow the ack) always finds the transfer complete.
 	if last {
 		r.markComplete()
 	}
-	if err := r.sendControl(protocol.Message{T: protocol.TypeAck, ID: e.ID}); err != nil {
-		return err
+	if ack {
+		if err := r.sendControl(protocol.Message{T: protocol.TypeAck, ID: e.ID}); err != nil {
+			return err
+		}
 	}
 	r.rep.FileDone(e, dest)
 	return nil
@@ -566,7 +662,7 @@ func checkReserved(m protocol.Manifest) error {
 // manifest: its own name if free, otherwise the first free "name-N". An
 // incoming folder is therefore never merged into an existing one, just as an
 // incoming file never replaces an existing file.
-func (r *receiverRun) placeFolders(m protocol.Manifest) ([]string, error) {
+func (r *receiverRun) placeFolders(m protocol.Manifest, prior *resumeState) ([]string, error) {
 	modes := map[string]uint32{}
 	var tops []string
 	for _, e := range m.Entries {
@@ -585,6 +681,13 @@ func (r *receiverRun) placeFolders(m protocol.Manifest) ([]string, error) {
 	var notices []string
 	r.folders = make(map[string]string, len(tops))
 	for _, top := range tops {
+		if name := r.priorFolder(prior, top); name != "" {
+			r.folders[top] = name // continue in the folder the earlier attempt made
+			r.placedMu.Lock()
+			r.placed = append(r.placed, name)
+			r.placedMu.Unlock()
+			continue
+		}
 		placed := false
 		for i := 0; i < 10000 && !placed; i++ {
 			name := top

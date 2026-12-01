@@ -280,7 +280,7 @@ func TestFailedFolderTransferLeavesNoEmptyFolders(t *testing.T) {
 		<-rep.first
 		cancel()
 	}()
-	res := runPair(t, plan, out, pairConfig{senderCtx: ctx, receiverRep: rep})
+	res := runPair(t, plan, out, pairConfig{senderCtx: ctx, receiverRep: rep, noResume: true})
 	if res.sendErr == nil || res.recvErr == nil {
 		t.Fatalf("expected both sides to fail: %v / %v", res.sendErr, res.recvErr)
 	}
