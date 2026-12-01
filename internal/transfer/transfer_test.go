@@ -76,6 +76,7 @@ func (r *countingReporter) Progress(n int64) {
 func (r *countingReporter) FileDone(protocol.Entry, string) { r.files.Add(1) }
 
 type pairConfig struct {
+	noResume    bool
 	lanes       int
 	confirm     func(context.Context, protocol.Manifest) (bool, error)
 	senderCtx   context.Context
@@ -109,9 +110,10 @@ func runPair(t testing.TB, plan Plan, out string, cfg pairConfig) pairResult {
 		Lanes:   cfg.lanes,
 	})
 	receiver := NewReceiver(ReceiverOptions{
-		Options: Options{NewPeer: netconfig.Loopback(), Signaler: b, Reporter: cfg.receiverRep, IdleTimeout: cfg.idle},
-		Dir:     out,
-		Confirm: cfg.confirm,
+		Options:  Options{NewPeer: netconfig.Loopback(), Signaler: b, Reporter: cfg.receiverRep, IdleTimeout: cfg.idle},
+		Dir:      out,
+		Confirm:  cfg.confirm,
+		NoResume: cfg.noResume,
 	})
 
 	var res pairResult
@@ -302,7 +304,7 @@ func TestSenderCancelMidTransfer(t *testing.T) {
 		<-recvRep.first
 		cancel()
 	}()
-	res := runPair(t, plan, out, pairConfig{senderCtx: ctx, receiverRep: recvRep})
+	res := runPair(t, plan, out, pairConfig{senderCtx: ctx, receiverRep: recvRep, noResume: true})
 	if !errors.Is(res.sendErr, context.Canceled) {
 		t.Fatalf("sender: %v, want context.Canceled", res.sendErr)
 	}
@@ -480,6 +482,8 @@ func startFakeSender(t *testing.T, out string, confirm func(context.Context, pro
 	}
 	select {
 	case <-f.opened:
+	case err := <-result:
+		result <- err // the receiver ended first, e.g. rejecting a channel
 	case <-time.After(testTimeout):
 		t.Fatal("control channel did not open")
 	}

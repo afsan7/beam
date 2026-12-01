@@ -208,3 +208,123 @@ func TestDecodePeerMessages(t *testing.T) {
 		t.Fatalf("valid peer_answer: %+v %v", m, err)
 	}
 }
+
+func TestResumeValidation(t *testing.T) {
+	m := Manifest{Entries: []Entry{{ID: 0, Path: "d", Dir: true}, {ID: 1, Path: "d/a", Size: 2*SegmentSize + 5}, {ID: 2, Path: "d/b", Size: 3}}, Total: 2*SegmentSize + 8}
+	h := strings.Repeat("ab", 32)
+	good := []ResumeOffer{
+		{ID: 1, Segments: []SegmentHash{{0, h}, {2 * SegmentSize, h}}},
+		{ID: 2, Saved: true, Segments: []SegmentHash{{0, h}}},
+	}
+	if err := ValidateOffers(m, good); err != nil {
+		t.Fatal(err)
+	}
+	bad := map[string][]ResumeOffer{
+		"directory":        {{ID: 0, Segments: []SegmentHash{{0, h}}}},
+		"unknown id":       {{ID: 9, Segments: []SegmentHash{{0, h}}}},
+		"repeated id":      {{ID: 2, Segments: []SegmentHash{{0, h}}}, {ID: 2, Segments: []SegmentHash{{0, h}}}},
+		"unaligned":        {{ID: 1, Segments: []SegmentHash{{5, h}}}},
+		"past end":         {{ID: 1, Segments: []SegmentHash{{3 * SegmentSize, h}}}},
+		"repeated segment": {{ID: 1, Segments: []SegmentHash{{0, h}, {0, h}}}},
+		"bad hash":         {{ID: 1, Segments: []SegmentHash{{0, "zz"}}}},
+		"incomplete saved": {{ID: 1, Saved: true, Segments: []SegmentHash{{0, h}}}},
+	}
+	for name, offers := range bad {
+		if err := ValidateOffers(m, offers); !errors.Is(err, ErrProtocol) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := ValidateSkips(good, []Skip{{ID: 1, Offsets: []int64{2 * SegmentSize}}, {ID: 2, Offsets: []int64{0}}}); err != nil {
+		t.Fatal(err)
+	}
+	badSkips := map[string][]Skip{
+		"not offered file":    {{ID: 0, Offsets: []int64{0}}},
+		"not offered segment": {{ID: 1, Offsets: []int64{SegmentSize}}},
+		"repeated":            {{ID: 1, Offsets: []int64{0, 0}}},
+		"repeated file":       {{ID: 1, Offsets: []int64{0}}, {ID: 1, Offsets: []int64{2 * SegmentSize}}},
+	}
+	for name, skips := range badSkips {
+		if err := ValidateSkips(good, skips); !errors.Is(err, ErrProtocol) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	saved := []ResumeOffer{{ID: 1, Saved: true, Segments: []SegmentHash{{0, h}, {SegmentSize, h}, {2 * SegmentSize, h}}}}
+	if err := ValidateSkips(saved, []Skip{{ID: 1, Offsets: []int64{0}}}); !errors.Is(err, ErrProtocol) {
+		t.Errorf("partial skip of a saved file: %v", err)
+	}
+}
+
+func TestResumePaging(t *testing.T) {
+	var offers []ResumeOffer
+	for i := range 3000 {
+		offers = append(offers, ResumeOffer{ID: i, Segments: []SegmentHash{{0, strings.Repeat("ab", 32)}}})
+	}
+	pages, err := ResumePages(offers)
+	if err != nil || len(pages) < 2 || !pages[len(pages)-1].Last {
+		t.Fatalf("pages: %d, %v", len(pages), err)
+	}
+	n := 0
+	for _, p := range pages {
+		data, err := Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += len(got.Offers)
+	}
+	if n != len(offers) {
+		t.Fatalf("paged %d offers, want %d", n, len(offers))
+	}
+	if pages, _ := SkipPages(nil); len(pages) != 1 || !pages[0].Last {
+		t.Fatal("an empty skip list must still send one final page")
+	}
+}
+
+func TestLargeOfferSpansPages(t *testing.T) {
+	h := strings.Repeat("cd", 32)
+	big := ResumeOffer{ID: 5, Saved: true}
+	var offsets []int64
+	for i := range 1500 { // a 47 GiB file
+		big.Segments = append(big.Segments, SegmentHash{int64(i) * SegmentSize, h})
+		offsets = append(offsets, int64(i)*SegmentSize)
+	}
+	pages, err := ResumePages([]ResumeOffer{big, {ID: 6, Segments: []SegmentHash{{0, h}}}})
+	if err != nil || len(pages) < 2 {
+		t.Fatalf("pages: %d, %v", len(pages), err)
+	}
+	var items []ResumeOffer
+	for _, p := range pages {
+		data, err := Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, got.Offers...)
+	}
+	merged, err := MergeOffers(items)
+	if err != nil || len(merged) != 2 || len(merged[0].Segments) != 1500 || !merged[0].Saved {
+		t.Fatalf("merged: %d offers, %v", len(merged), err)
+	}
+	if _, err := MergeOffers([]ResumeOffer{{ID: 1, Saved: true}, {ID: 1}}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("inconsistent Saved: %v", err)
+	}
+
+	skipPages, err := SkipPages([]Skip{{ID: 5, Offsets: offsets}, {ID: 5, Offsets: nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skips []Skip
+	for _, p := range skipPages {
+		skips = append(skips, p.Skips...)
+	}
+	mergedSkips, err := MergeSkips(skips)
+	if err != nil || len(mergedSkips) != 1 || len(mergedSkips[0].Offsets) != 1500 {
+		t.Fatalf("merged skips: %+v, %v", len(mergedSkips), err)
+	}
+}

@@ -9,7 +9,9 @@
 //
 //	both:     hello{v}
 //	sender:   manifest{count,total,entries,last} (one or more pages)
-//	receiver: accept | reject{reason}
+//	receiver: resume{offers,last} pages, when it kept part of an earlier
+//	          attempt (see resume.go), then accept | reject{reason}
+//	sender:   skip{skips,last} pages, in answer to resume pages
 //	sender:   peer_offer{conn,sdp} per extra connection; receiver: peer_answer{conn,sdp}
 //	sender:   on any lane, per file segment: begin{id,offset}, binary chunks,
 //	          end{id,offset,sha256}
@@ -33,7 +35,7 @@ import (
 )
 
 // Version is the wire protocol version. Peers must match exactly.
-const Version = 3
+const Version = 4
 
 // Channel labels.
 const (
@@ -85,6 +87,9 @@ const (
 	// TypePeerOffer and TypePeerAnswer negotiate extra connections in-band.
 	TypePeerOffer  Type = "peer_offer"
 	TypePeerAnswer Type = "peer_answer"
+	// TypeResume and TypeSkip negotiate resuming an interrupted transfer.
+	TypeResume Type = "resume"
+	TypeSkip   Type = "skip"
 	// TypeKeepalive tells the peer that a slow local step, such as syncing a
 	// large file to disk, is still in progress. It carries no other meaning.
 	TypeKeepalive Type = "keepalive"
@@ -112,6 +117,10 @@ type Message struct {
 	// peer_offer, peer_answer
 	Conn int    `json:"conn,omitempty"`
 	SDP  string `json:"sdp,omitempty"`
+
+	// resume, skip (paged with Last)
+	Offers []ResumeOffer `json:"offers,omitempty"`
+	Skips  []Skip        `json:"skips,omitempty"`
 
 	// reject, error
 	Reason string `json:"reason,omitempty"`
@@ -198,6 +207,9 @@ func Decode(data []byte) (Message, error) {
 		if m.T == TypeEnd && !isHexSHA256(m.SHA256) {
 			return m, protocolErrorf("end for id %d has malformed sha256", m.ID)
 		}
+	case TypeResume, TypeSkip:
+		// Contents are checked against the manifest by ValidateOffers and
+		// ValidateSkips once every page has arrived.
 	case TypePeerOffer, TypePeerAnswer:
 		if m.Conn < 1 || m.Conn >= MaxLanes {
 			return m, protocolErrorf("%s for connection %d out of range", m.T, m.Conn)

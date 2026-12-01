@@ -42,6 +42,15 @@ type Store struct {
 	// ownStaging records that this store created StagingDir, so Close only
 	// ever removes a directory Beam made.
 	ownStaging bool
+	// session is this transfer's folder inside StagingDir (see BeginSession),
+	// locked through lockF. primary is false for a second receiver's
+	// separate folder, which is never resumed.
+	session string
+	lockF   *os.File
+	primary bool
+	// lockErr is set when session folders cannot be locked here, which
+	// turns resuming off.
+	lockErr error
 
 	mu     sync.Mutex
 	open   map[*Partial]struct{}
@@ -78,6 +87,10 @@ func (s *Store) Prepare() error {
 	case !info.IsDir():
 		_ = root.Close()
 		return fmt.Errorf("%w: %s in the output directory is not a directory", errWrite, StagingDir)
+	default:
+		// An existing one is Beam's if it holds only Beam session folders
+		// (left by an attempt to resume); then it may be removed once empty.
+		s.ownStaging = onlySessions(root)
 	}
 	s.mu.Lock()
 	s.root = root
@@ -85,10 +98,11 @@ func (s *Store) Prepare() error {
 	return nil
 }
 
-// Close aborts every unpublished file, removes the staging directory if this
-// store created it and it is empty, and releases the root. Create fails once
-// Close has started.
-func (s *Store) Close() error {
+// Close releases the store. With keep, unpublished files and the session
+// folder stay on disk for a later attempt to resume; otherwise they are
+// removed, along with the staging directory if this store created it and it
+// is empty. Create fails once Close has started.
+func (s *Store) Close(keep bool) error {
 	s.mu.Lock()
 	s.closed = true
 	open := make([]*Partial, 0, len(s.open))
@@ -98,10 +112,17 @@ func (s *Store) Close() error {
 	root := s.root
 	s.mu.Unlock()
 	for _, p := range open {
-		p.Abort()
+		if keep {
+			p.detach()
+		} else {
+			p.Abort()
+		}
 	}
 	if root == nil {
 		return nil
+	}
+	if s.session != "" {
+		s.release(keep)
 	}
 	if s.ownStaging {
 		_ = root.Remove(StagingDir) // fails harmlessly if not empty
@@ -109,9 +130,27 @@ func (s *Store) Close() error {
 	return root.Close()
 }
 
-// Create stages a new file for entry e, to be published at dest (a
-// slash-separated path relative to the output directory).
+// Create stages entry e, to be published at dest (a slash-separated path
+// relative to the output directory). In a session (see BeginSession) the part
+// file is named after the entry, and one kept from a failed attempt is
+// continued: the session folder belongs to this transfer alone.
 func (s *Store) Create(e protocol.Entry, dest string) (*Partial, error) {
+	if s.session != "" {
+		name := s.partName(e.ID)
+		flags := os.O_RDWR | os.O_CREATE
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.root == nil {
+			return nil, fmt.Errorf("%w: store is closed", errWrite)
+		}
+		f, err := s.root.OpenFile(localPath(name), flags, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
+		}
+		p := &Partial{store: s, entry: e, dest: dest, name: localPath(name), f: f}
+		s.open[p] = struct{}{}
+		return p, nil
+	}
 	for range 8 {
 		var b [8]byte
 		_, _ = rand.Read(b[:])
@@ -381,6 +420,18 @@ func (p *Partial) Commit() (string, error) {
 		return "", err
 	}
 	return dest, nil
+}
+
+// detach closes the staged file but leaves it on disk, to be resumed.
+func (p *Partial) detach() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.closed = true
+	_ = p.f.Close()
+	p.store.forget(p)
 }
 
 // Abort discards the staged file. Writes in progress on other lanes fail.

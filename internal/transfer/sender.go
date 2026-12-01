@@ -39,8 +39,10 @@ type Sender struct {
 	plan Plan
 	opts SenderOptions
 
-	// extrasUsed counts extra connections that carried data (tests only).
+	// extrasUsed counts extra connections that carried data, and sentBytes
+	// the file bytes put on the wire (tests only).
 	extrasUsed atomic.Int32
+	sentBytes  atomic.Int64
 }
 
 // NewSender returns a sender for plan.
@@ -76,9 +78,14 @@ type senderRun struct {
 
 	answers map[int]chan string // extra connection -> its answer
 
-	ackMu    sync.Mutex
-	sentSegs map[int]int // file id -> segments fully sent
-	acked    map[int]bool
+	ackMu       sync.Mutex
+	sentSegs    map[int]int // file id -> segments fully sent
+	acked       map[int]bool
+	fileStarted map[int]bool
+
+	// skip lists, per file, segments the receiver already has (resuming).
+	// Written before the workers start, read-only afterwards.
+	skip map[int]map[int64]bool
 }
 
 // Run performs the transfer. It returns nil only after the receiver has
@@ -97,6 +104,8 @@ func (snd *Sender) Run(ctx context.Context) (Result, error) {
 		answers:  map[int]chan string{},
 		sentSegs: map[int]int{},
 		acked:    map[int]bool{},
+
+		fileStarted: map[int]bool{},
 	}
 	for c := 1; c < r.lanes; c++ {
 		r.answers[c] = make(chan string, 1)
@@ -241,9 +250,29 @@ func (r *senderRun) drive(accepted chan struct{}) error {
 	}
 
 	r.rep.Status("Waiting for the receiver to accept")
-	m, err := r.expect(protocol.TypeAccept, protocol.TypeReject)
-	if err != nil {
-		return err
+	var offers []protocol.ResumeOffer
+	var m protocol.Message
+	maxSegs := r.maxOfferItems()
+	offerPages, offerSegs := 0, 0
+	for {
+		var err error
+		m, err = r.expect(protocol.TypeAccept, protocol.TypeReject, protocol.TypeResume)
+		if err != nil {
+			return err
+		}
+		if m.T != protocol.TypeResume {
+			break
+		}
+		// Bound everything a receiver can make us buffer: pages (even
+		// empty ones), items, and segment hashes.
+		offerPages++
+		offers = append(offers, m.Offers...)
+		for _, o := range m.Offers {
+			offerSegs += len(o.Segments)
+		}
+		if offerPages > maxSegs || len(offers) > maxSegs || offerSegs > maxSegs {
+			return fmt.Errorf("%w: too many resume offers", protocol.ErrProtocol)
+		}
 	}
 	if m.T == protocol.TypeReject {
 		if m.Reason != "" {
@@ -256,13 +285,21 @@ func (r *senderRun) drive(accepted chan struct{}) error {
 	r.rep.Start(r.plan.Manifest)
 	r.touch()
 	r.transferring.Store(true)
+	remaining := r.plan.Manifest.Files()
+	if len(offers) > 0 {
+		done, err := r.resume(offers)
+		if err != nil {
+			return err
+		}
+		remaining -= done
+	}
 	r.spawn(r.feed)
 	close(accepted)
 	for c := 1; c < r.lanes; c++ {
 		r.spawn(func() { r.openConnection(c) })
 	}
 
-	for remaining := r.plan.Manifest.Files(); remaining > 0; {
+	for remaining > 0 {
 		m, err := r.expect(protocol.TypeAck, protocol.TypePeerAnswer)
 		if err != nil {
 			return err
@@ -294,8 +331,12 @@ func (r *senderRun) feed() {
 			continue
 		}
 		for i := range protocol.Segments(e.Size) {
+			offset := int64(i) * protocol.SegmentSize
+			if r.skip[e.ID][offset] {
+				continue // the receiver already has it
+			}
 			select {
-			case r.jobs <- job{id: e.ID, offset: int64(i) * protocol.SegmentSize}:
+			case r.jobs <- job{id: e.ID, offset: offset}:
 			case <-r.done:
 				return
 			}
@@ -399,7 +440,7 @@ func (r *senderRun) recordAck(id int) error {
 	entries := r.plan.Manifest.Entries
 	r.ackMu.Lock()
 	valid := id >= 0 && id < len(entries) && !entries[id].Dir &&
-		r.sentSegs[id] == protocol.Segments(entries[id].Size) && !r.acked[id]
+		r.sentSegs[id] == protocol.Segments(entries[id].Size)-len(r.skip[id]) && !r.acked[id]
 	if valid {
 		r.acked[id] = true
 	}
@@ -434,7 +475,11 @@ func (r *senderRun) sendSegment(l *lane, j job, buf []byte) error {
 	if err := sendMessage(l.dc, protocol.Message{T: protocol.TypeBegin, ID: j.id, Offset: j.offset}); err != nil {
 		return r.sendErr(err)
 	}
-	if j.offset == 0 {
+	r.ackMu.Lock()
+	first := !r.fileStarted[j.id]
+	r.fileStarted[j.id] = true
+	r.ackMu.Unlock()
+	if first {
 		r.rep.FileStart(e)
 	}
 
@@ -454,6 +499,7 @@ func (r *senderRun) sendSegment(l *lane, j job, buf []byte) error {
 			return r.sendErr(fmt.Errorf("sending %s: %w", e.Path, err))
 		}
 		remaining -= int64(n)
+		r.sender.sentBytes.Add(int64(n))
 		r.touch()
 		r.rep.Progress(int64(n))
 		if err := r.waitBuffer(l); err != nil {

@@ -19,7 +19,7 @@ func TestSegmentOddChunks(t *testing.T) {
 	if err := s.Prepare(); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer s.Close(false)
 
 	data := randomBytes(3*writeBufferSize+777, 5)
 	e := protocol.Entry{Path: "odd.bin", Size: int64(len(data)), Mode: 0o644}
