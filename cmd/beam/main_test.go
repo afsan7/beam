@@ -370,3 +370,26 @@ func TestCLISendFolder(t *testing.T) {
 		t.Fatalf("album/sub/c.txt = %q, %v", data, err)
 	}
 }
+
+func TestCLIConfig(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfg, []byte(`{"turn":[{"url":"turn:relay.example:3478","username":"alice","password":"hunter2"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	e := &env{stdin: strings.NewReader(""), stdout: &out, stderr: &errOut, getenv: func(string) string { return "" }}
+	if code := e.run(context.Background(), []string{"config", "--config", cfg, "--no-stun"}); code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	got := out.String()
+	if strings.Contains(got, "hunter2") || !strings.Contains(got, "turn:relay.example:3478 (user alice") || !strings.Contains(got, "STUN: off") {
+		t.Fatalf("beam config output:\n%s", got)
+	}
+
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(bad, []byte(`{"relay_only": true}`), 0o600)
+	errOut.Reset()
+	if code := e.run(context.Background(), []string{"send", "--config", bad, cfg}); code != exitUsage || !strings.Contains(errOut.String(), "relay-only mode needs a TURN server") {
+		t.Fatalf("relay-only without TURN: exit %d\n%s", code, errOut.String())
+	}
+}
