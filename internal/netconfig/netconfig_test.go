@@ -257,3 +257,19 @@ func TestLoadPrecedenceEdgeCases(t *testing.T) {
 		t.Fatalf("unreadable config (a directory): %v", err)
 	}
 }
+
+func TestLoadServer(t *testing.T) {
+	path := writeConfig(t, `{"server": "beam.example.com"}`, 0o600)
+	l, err := Load(Overrides{ConfigPath: path}, envOf(nil))
+	if err != nil || l.Server != "beam.example.com" {
+		t.Fatalf("file server: %q, %v", l.Server, err)
+	}
+	l, _ = Load(Overrides{ConfigPath: path}, envOf(map[string]string{EnvServer: "env.example"}))
+	if l.Server != "env.example" {
+		t.Fatalf("env server: %q", l.Server)
+	}
+	l, _ = Load(Overrides{ConfigPath: path, Server: "flag.example"}, envOf(map[string]string{EnvServer: "env.example"}))
+	if l.Server != "flag.example" || !strings.Contains(strings.Join(l.Describe(), "\n"), "Pairing server: flag.example") {
+		t.Fatalf("flag server: %q", l.Server)
+	}
+}

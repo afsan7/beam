@@ -20,6 +20,7 @@ import (
 
 	"github.com/afsan7/beam/internal/netconfig"
 	"github.com/afsan7/beam/internal/signaling/manual"
+	"github.com/afsan7/beam/internal/signaling/rendezvous"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -391,5 +392,179 @@ func TestCLIConfig(t *testing.T) {
 	errOut.Reset()
 	if code := e.run(context.Background(), []string{"send", "--config", bad, cfg}); code != exitUsage || !strings.Contains(errOut.String(), "relay-only mode needs a TURN server") {
 		t.Fatalf("relay-only without TURN: exit %d\n%s", code, errOut.String())
+	}
+}
+
+// TestMain keeps the CLI tests away from the developer's own config file and
+// BEAM_* environment.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "beam-cli-test")
+	if err != nil {
+		panic(err)
+	}
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		os.Setenv(k, home)
+	}
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "BEAM_") {
+			os.Unsetenv(k)
+		}
+	}
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
+// startPairingServer runs `beam server` in-process on a free port and returns
+// its address; the server stops when the test ends.
+func startPairingServer(t *testing.T) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	var stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		e := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr}
+		done <- e.run(ctx, []string{"server", "--listen", "127.0.0.1:0", "--quiet"})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case code := <-done:
+			if code != exitOK {
+				t.Errorf("beam server exited %d:\n%s", code, stderr.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("beam server did not stop")
+		}
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, rest, ok := strings.Cut(stderr.String(), "listening on "); ok {
+			addr, _, _ := strings.Cut(rest, "\n")
+			return "ws://" + addr
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("beam server did not start:\n%s", stderr.String())
+	return ""
+}
+
+func TestCLIPairingCode(t *testing.T) {
+	server := startPairingServer(t)
+	src := writeSource(t, "paired.txt", "sent with a code")
+	out := t.TempDir()
+
+	codes := make(chan string, 1)
+	sendOut := &lineWriter{lines: codes}
+	var sendErr, recvErr syncBuffer
+	sender := &env{stdin: strings.NewReader(""), stdout: sendOut, stderr: &sendErr, newPeer: netconfig.Loopback()}
+	results := make(chan [2]int, 1)
+	sendCode := make(chan int, 1)
+	go func() { sendCode <- sender.run(context.Background(), []string{"send", "--server", server, src}) }()
+
+	var code string
+	select {
+	case code = <-codes:
+	case <-time.After(cliTimeout):
+		t.Fatalf("no code printed:\n%s", sendErr.String())
+	}
+	if !strings.Contains(sendErr.String(), "beam receive "+code) {
+		t.Fatalf("sender did not explain the code:\n%s", sendErr.String())
+	}
+	receiver := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &recvErr, newPeer: netconfig.Loopback()}
+	recvCode := receiver.run(context.Background(), []string{"receive", "--server", server, "-y", "--out", out, code})
+	select {
+	case s := <-sendCode:
+		results <- [2]int{s, recvCode}
+	case <-time.After(cliTimeout):
+		t.Fatal("sender did not finish")
+	}
+	if r := <-results; r != [2]int{exitOK, exitOK} {
+		t.Fatalf("exit codes %v\nsender:\n%s\nreceiver:\n%s", r, sendErr.String(), recvErr.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(out, "paired.txt")); err != nil || string(data) != "sent with a code" {
+		t.Fatalf("paired.txt = %q, %v", data, err)
+	}
+
+	// The code is spent.
+	var again syncBuffer
+	e := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &again, newPeer: netconfig.Loopback()}
+	if c := e.run(context.Background(), []string{"receive", "--server", server, "-y", "--out", out, code}); c != exitFailure || !strings.Contains(again.String(), "did not work") {
+		t.Fatalf("reusing a code: exit %d\n%s", c, again.String())
+	}
+}
+
+func TestCLIPairingUsageErrors(t *testing.T) {
+	cases := [][]string{
+		{"receive", "7-anchor-badge"},                        // no server
+		{"receive", "--server", "ws://x", "not-a-code"},      // bad code
+		{"receive", "--server", "ftp://x", "7-anchor-badge"}, // bad server address
+		{"receive", "--server", "ws://x", "7-anchor-badge", "extra"},
+		{"server", "--tls-cert", "only-one"},
+	}
+	for _, args := range cases {
+		var stderr bytes.Buffer
+		e := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr}
+		if code := e.run(context.Background(), args); code != exitUsage {
+			t.Errorf("beam %v exited %d, want %d:\n%s", args, code, exitUsage, stderr.String())
+		}
+	}
+}
+
+// lineWriter sends the first complete line written to it.
+type lineWriter struct {
+	mu    sync.Mutex
+	buf   []byte
+	lines chan string
+	sent  bool
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	if i := bytes.IndexByte(w.buf, '\n'); i >= 0 && !w.sent {
+		w.sent = true
+		w.lines <- strings.TrimSpace(string(w.buf[:i]))
+	}
+	return len(p), nil
+}
+
+func TestStoppingServerEndsWaitingCodes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		e := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr}
+		done <- e.run(ctx, []string{"server", "--listen", "127.0.0.1:0", "--quiet"})
+	}()
+	var addr string
+	for deadline := time.Now().Add(10 * time.Second); addr == "" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, rest, ok := strings.Cut(stderr.String(), "listening on "); ok {
+			addr, _, _ = strings.Cut(rest, "\n")
+		}
+	}
+	host, err := rendezvous.Open(context.Background(), "ws://"+addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	waiting := make(chan error, 1)
+	go func() {
+		waiting <- host.Send(context.Background(), webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "x"})
+	}()
+
+	cancel()
+	select {
+	case err := <-waiting:
+		if err == nil {
+			t.Fatal("a waiting code succeeded after the server stopped")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopping the server left a waiting code hanging")
+	}
+	if code := <-done; code != exitOK {
+		t.Fatalf("beam server exited %d", code)
 	}
 }

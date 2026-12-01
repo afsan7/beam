@@ -23,6 +23,7 @@ const (
 	EnvTURNUsername = "BEAM_TURN_USERNAME"
 	EnvTURNPassword = "BEAM_TURN_PASSWORD"
 	EnvRelayOnly    = "BEAM_RELAY_ONLY"
+	EnvServer       = "BEAM_SERVER"
 )
 
 // ErrInvalid marks settings that are wrong (as opposed to a config file that
@@ -40,6 +41,7 @@ type Overrides struct {
 	TURN       []string
 	TURNUser   string
 	RelayOnly  *bool
+	Server     string
 }
 
 // Loaded is the effective configuration and where it came from.
@@ -52,6 +54,9 @@ type Loaded struct {
 	// Warnings are problems worth telling the user about that do not stop
 	// Beam, such as a config file with a password that others can read.
 	Warnings []string
+	// Server is the pairing server address, if any; with none, codes are
+	// copied and pasted.
+	Server string
 }
 
 // fileConfig is the JSON config file format.
@@ -60,6 +65,7 @@ type fileConfig struct {
 	NoSTUN    *bool        `json:"no_stun"`
 	TURN      []TURNServer `json:"turn"`
 	RelayOnly *bool        `json:"relay_only"`
+	Server    string       `json:"server"`
 }
 
 // DefaultPath returns the platform's config file location, such as
@@ -147,6 +153,7 @@ func Load(o Overrides, getenv func(string) string) (Loaded, error) {
 		}
 	}
 	l.RelayOnly = firstBool(o.RelayOnly, envRelay, file.RelayOnly)
+	l.Server = firstString(o.Server, strings.TrimSpace(getenv(EnvServer)), file.Server)
 
 	var fromFile bool
 	l.TURN, fromFile = resolveTURN(o, getenv, file.TURN)
@@ -325,6 +332,11 @@ func (l Loaded) Describe() []string {
 	}
 	if l.RelayOnly {
 		lines = append(lines, "Relay only: yes")
+	}
+	if l.Server == "" {
+		lines = append(lines, "Pairing server: none (codes are copied and pasted)")
+	} else {
+		lines = append(lines, "Pairing server: "+l.Server)
 	}
 	return lines
 }
