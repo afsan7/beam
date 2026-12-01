@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -18,6 +20,7 @@ import (
 	"github.com/afsan7/beam/internal/netconfig"
 	"github.com/afsan7/beam/internal/protocol"
 	"github.com/afsan7/beam/internal/signaling/manual"
+	"github.com/afsan7/beam/internal/signaling/rendezvous"
 	"github.com/afsan7/beam/internal/transfer"
 	"github.com/afsan7/beam/internal/ui"
 	"golang.org/x/term"
@@ -128,6 +131,8 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 		return e.send(ctx, args[1:])
 	case "receive", "recv":
 		return e.receive(ctx, args[1:])
+	case "server":
+		return e.server(ctx, args[1:])
 	case "config":
 		return e.config(args[1:])
 	}
@@ -151,6 +156,7 @@ type common struct {
 	connectTimeout time.Duration
 	idleTimeout    time.Duration
 	net            netFlags
+	manual         bool
 }
 
 // netFlags are the network settings of every command that connects.
@@ -162,6 +168,7 @@ type netFlags struct {
 	turn      stringList
 	turnUser  string
 	relayOnly bool
+	server    string
 }
 
 func (n *netFlags) register(fs *flag.FlagSet) {
@@ -172,13 +179,14 @@ func (n *netFlags) register(fs *flag.FlagSet) {
 	fs.Var(&n.turn, "turn", "TURN relay URL such as turn:turn.example.com:3478 (repeatable)")
 	fs.StringVar(&n.turnUser, "turn-user", "", "username for --turn relays; the password comes from "+netconfig.EnvTURNPassword)
 	fs.BoolVar(&n.relayOnly, "relay-only", false, "send everything through the TURN relay, never directly")
+	fs.StringVar(&n.server, "server", "", "pairing server address, for short codes instead of copy and paste (or "+netconfig.EnvServer+")")
 }
 
 // overrides returns only the flags that were actually given.
 func (n *netFlags) overrides() netconfig.Overrides {
 	set := map[string]bool{}
 	n.fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	o := netconfig.Overrides{ConfigPath: n.config, STUN: n.stun, TURN: n.turn, TURNUser: n.turnUser}
+	o := netconfig.Overrides{ConfigPath: n.config, STUN: n.stun, TURN: n.turn, TURNUser: n.turnUser, Server: n.server}
 	if set["no-stun"] {
 		o.NoSTUN = &n.noSTUN
 	}
@@ -206,6 +214,7 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.quiet, "quiet", false, "print only errors")
 	fs.BoolVar(&c.quiet, "q", false, "shorthand for --quiet")
 	c.net.register(fs)
+	fs.BoolVar(&c.manual, "manual", false, "copy and paste codes even if a pairing server is set")
 	fs.DurationVar(&c.connectTimeout, "connect-timeout", transfer.DefaultConnectTimeout, "how long to wait for the connection after the codes are exchanged")
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", transfer.DefaultIdleTimeout, "fail if no data moves for this long")
 }
@@ -244,13 +253,9 @@ func (e *env) loadNetwork(n *netFlags) (netconfig.Loaded, error) {
 	return l, nil
 }
 
-func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) (transfer.Options, error) {
+func (e *env) options(c *common, l netconfig.Loaded, rep transfer.Reporter, sig transfer.Signaler) transfer.Options {
 	newPeer := e.newPeer
 	if newPeer == nil {
-		l, err := e.loadNetwork(&c.net)
-		if err != nil {
-			return transfer.Options{}, err
-		}
 		newPeer = l.PeerFactory()
 	}
 	return transfer.Options{
@@ -259,7 +264,109 @@ func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) (
 		Reporter:       rep,
 		ConnectTimeout: c.connectTimeout,
 		IdleTimeout:    c.idleTimeout,
-	}, nil
+	}
+}
+
+// pairing reports whether to use the pairing server, checking its address.
+func pairing(c *common, l netconfig.Loaded) (bool, error) {
+	if l.Server == "" || c.manual {
+		return false, nil
+	}
+	if _, err := rendezvous.ServerURL(l.Server); err != nil {
+		return false, usageError{err.Error()}
+	}
+	return true, nil
+}
+
+// showCode prints the pairing code: alone on stdout (or as a JSON event),
+// with instructions on stderr.
+func (e *env) showCode(c *common, rep ui.Reporter, code string) error {
+	if c.json {
+		return rep.Signal("code", code)
+	}
+	if !c.quiet {
+		fmt.Fprintf(e.stderr, "On the other computer, run:\n\n    beam receive %s\n\n(with the same pairing server; the code works once)\n", code)
+	}
+	_, err := fmt.Fprintln(e.stdout, code)
+	return err
+}
+
+// server runs a pairing server until interrupted.
+func (e *env) server(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	listen := fs.String("listen", ":8080", "address to listen on")
+	cert := fs.String("tls-cert", "", "TLS certificate file (serve wss:// directly; or put a TLS proxy in front)")
+	key := fs.String("tls-key", "", "TLS key file")
+	wait := fs.Duration("code-lifetime", 30*time.Minute, "how long a code waits for its receiver")
+	quiet := fs.Bool("quiet", false, "do not log pairings")
+	trustProxy := fs.Bool("trust-proxy", false, "rate-limit by the X-Forwarded-For address a reverse proxy adds (only behind one)")
+	fs.Usage = func() {
+		printCommandUsage(fs, "server [flags]", "Run a pairing server, so senders can share short codes like 7-harbor-lantern.\nIt only relays encrypted connection details; files never pass through it.")
+	}
+	rest, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return usagef("server: unexpected argument %q", rest[0])
+	}
+	if (*cert == "") != (*key == "") {
+		return usagef("server: --tls-cert and --tls-key go together")
+	}
+	if *wait <= 0 {
+		return usagef("server: --code-lifetime must be positive")
+	}
+	opts := rendezvous.ServerOptions{WaitTimeout: *wait, TrustProxy: *trustProxy}
+	if !*quiet {
+		opts.Logf = func(format string, args ...any) {
+			fmt.Fprintf(e.stderr, "%s %s\n", time.Now().Format(time.DateTime), fmt.Sprintf(format, args...))
+		}
+	}
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	// Shutdown does not end WebSocket sessions, so give every request a
+	// context that is cancelled when the server stops.
+	base, stopSessions := context.WithCancel(context.Background())
+	defer stopSessions()
+	srv := &http.Server{
+		Handler:           rendezvous.NewServer(opts),
+		BaseContext:       func(net.Listener) context.Context { return base },
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+	scheme := "ws"
+	if *cert != "" {
+		scheme = "wss"
+	}
+	fmt.Fprintf(e.stderr, "Beam pairing server listening on %s\nClients use: --server %s://THIS-HOST:%d\n", ln.Addr(), scheme, ln.Addr().(*net.TCPAddr).Port)
+	served := make(chan struct{})
+	defer close(served)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+		case <-served:
+			return
+		}
+		stopSessions()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	if *cert != "" {
+		err = srv.ServeTLS(ln, *cert, *key)
+	} else {
+		err = srv.Serve(ln)
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		<-stopped  // let in-flight responses finish
+		return nil // stopped with Ctrl-C
+	}
+	return err
 }
 
 // config prints the network settings send and receive would use.
@@ -296,7 +403,8 @@ To keep settings, create that file, for example:
   {
     "stun": ["stun:stun.l.google.com:19302"],
     "turn": [{"url": "turn:turn.example.com:3478", "username": "you", "password": "secret"}],
-    "relay_only": false
+    "relay_only": false,
+    "server": "beam.example.com"
   }
 `
 
@@ -349,13 +457,30 @@ func (e *env) send(ctx context.Context, args []string) error {
 		}
 	}
 
-	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
-	in := lineinput.New(e.stdin)
-	opts, err := e.options(&c, rep, e.signaler(&c, in, rep, "receiver"))
+	l, err := e.loadNetwork(&c.net)
 	if err != nil {
 		return err
 	}
-	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: opts, Lanes: *lanes})
+	usePairing, err := pairing(&c, l)
+	if err != nil {
+		return err
+	}
+	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
+	var sig transfer.Signaler
+	if usePairing {
+		host, err := rendezvous.Open(ctx, l.Server)
+		if err != nil {
+			return err
+		}
+		defer host.Close()
+		if err := e.showCode(&c, rep, host.Code()); err != nil {
+			return err
+		}
+		sig = host
+	} else {
+		sig = e.signaler(&c, lineinput.New(e.stdin), rep, "receiver")
+	}
+	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: e.options(&c, l, rep, sig), Lanes: *lanes})
 	res, err := sender.Run(ctx)
 	rep.Finish(res, err)
 	return err
@@ -371,20 +496,40 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	yes := fs.Bool("yes", false, "accept the transfer without asking")
 	fs.BoolVar(yes, "y", false, "shorthand for --yes")
 	fs.Usage = func() {
-		printCommandUsage(fs, "receive [flags]", "Receive files. Reads the sender's offer, prints a reply for the sender, and asks before saving anything.")
+		printCommandUsage(fs, "receive [flags] [code]", "Receive files. With a code from the sender, pairs through the pairing server; without one,\nreads the sender's pasted offer and prints a reply to paste back. Asks before saving anything.")
 	}
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(rest) > 0 {
-		return usagef("receive: unexpected argument %q", rest[0])
+	if len(rest) > 1 {
+		return usagef("receive: unexpected argument %q", rest[1])
+	}
+	code := ""
+	if len(rest) == 1 {
+		if code, _, err = rendezvous.ParseCode(rest[0]); err != nil {
+			return usagef("receive: %v", err)
+		}
 	}
 	if *out == "" {
 		return usagef("receive: --out cannot be empty")
 	}
 	if info, err := os.Stat(*out); err == nil && !info.IsDir() {
 		return usagef("receive: %s is not a directory", *out)
+	}
+
+	l, err := e.loadNetwork(&c.net)
+	if err != nil {
+		return err
+	}
+	if code != "" && l.Server == "" {
+		return usagef("receive: a code needs the pairing server the sender used: give --server or set %s (or run beam receive without a code to copy and paste)", netconfig.EnvServer)
+	}
+	if code != "" {
+		c.manual = false
+		if _, err := pairing(&c, l); err != nil {
+			return err
+		}
 	}
 
 	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
@@ -395,11 +540,19 @@ func (e *env) receive(ctx context.Context, args []string) error {
 		}
 		return askConsent(ctx, e.stderr, in, m)
 	}
-	opts, err := e.options(&c, rep, e.signaler(&c, in, rep, "sender"))
-	if err != nil {
-		return err
+	var sig transfer.Signaler
+	if code != "" {
+		rep.Status("Pairing with the sender")
+		ch, err := rendezvous.Join(ctx, l.Server, code)
+		if err != nil {
+			return err
+		}
+		defer ch.Close()
+		sig = ch
+	} else {
+		sig = e.signaler(&c, in, rep, "sender")
 	}
-	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: opts, Dir: *out, Confirm: confirm})
+	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: e.options(&c, l, rep, sig), Dir: *out, Confirm: confirm})
 	res, err := receiver.Run(ctx)
 	rep.Finish(res, err)
 	return err
@@ -474,13 +627,16 @@ func printUsage(w io.Writer) {
 
 Usage:
   beam send [flags] <path>...    send files and folders
-  beam receive [flags]           receive files into the current directory
+  beam receive [flags] [code]    receive files into the current directory
+  beam server [flags]            run a pairing server for short codes
   beam config                    show the network settings in use
   beam version                   print the version
   beam help                      show this help
 
-The sender prints an offer; paste it into the receiver. The receiver prints a
-reply; paste it back into the sender. Files move peer-to-peer, encrypted, and
+With a pairing server (--server, BEAM_SERVER, or the config file), the sender
+prints a short code such as 7-harbor-lantern and the receiver runs
+'beam receive 7-harbor-lantern'. Without one, the sender prints an offer
+to paste into the receiver, and the receiver prints a reply to paste back. Files move peer-to-peer, encrypted, and
 are checked with SHA-256 before they are saved. Existing files are never
 overwritten.
 
