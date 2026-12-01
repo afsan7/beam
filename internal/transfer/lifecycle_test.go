@@ -90,8 +90,8 @@ func TestReplyTimeout(t *testing.T) {
 	})
 	start := time.Now()
 	_, err = rcv.Run(context.Background())
-	if !errors.Is(err, ErrConnectTimeout) {
-		t.Fatalf("receiver: %v, want ErrConnectTimeout", err)
+	if !errors.Is(err, ErrReplyTimeout) {
+		t.Fatalf("receiver: %v, want ErrReplyTimeout", err)
 	}
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("reply timeout took %v", d)

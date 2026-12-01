@@ -14,6 +14,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,6 +108,7 @@ var (
 	ErrPeerClosed       = errors.New("the other side closed the connection")
 	ErrConnectionFailed = errors.New("connection failed")
 	ErrConnectTimeout   = errors.New("timed out connecting to the other side")
+	ErrReplyTimeout     = errors.New("no connection: either the sender has not used this reply, or the two machines cannot reach each other directly")
 	ErrStalled          = errors.New("transfer stalled")
 	ErrVersionMismatch  = errors.New("incompatible Beam versions")
 )
@@ -319,7 +322,7 @@ func (s *session) addPeer(pc *webrtc.PeerConnection, index int) *peer {
 			case recovered:
 				s.rep.Notice("Connection recovered")
 			case index == 0:
-				s.rep.Notice("Connected")
+				s.rep.Notice(describePath(pc))
 			}
 		case webrtc.PeerConnectionStateDisconnected:
 			if !p.connected.Load() {
@@ -515,7 +518,7 @@ func (s *session) waitConnected(receiver bool) error {
 		case <-s.done:
 			return errFinished
 		case <-timer.C:
-			return fmt.Errorf("%w: the sender did not use this reply within %s", ErrConnectTimeout, s.opts.ReplyTimeout)
+			return fmt.Errorf("%w (waited %s)", ErrReplyTimeout, s.opts.ReplyTimeout)
 		}
 	}
 	timer := time.NewTimer(s.opts.ConnectTimeout)
@@ -633,4 +636,41 @@ func publicReason(err error) string {
 		return "could not save a file"
 	}
 	return "internal error"
+}
+
+// describePath says how pc got through, from the ICE candidate pair it
+// selected: directly on a local network, directly across the internet
+// (through NAT), or through a TURN relay.
+func describePath(pc *webrtc.PeerConnection) string {
+	sctp := pc.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return "Connected"
+	}
+	pair, err := sctp.Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		return "Connected"
+	}
+	switch {
+	case pair.Local.Typ == webrtc.ICECandidateTypeRelay:
+		return "Connected through your TURN relay (" + pair.Local.Address + ")"
+	case pair.Remote.Typ == webrtc.ICECandidateTypeRelay:
+		return "Connected through the other side's TURN relay"
+	case privateAddress(pair.Local.Address) && privateAddress(pair.Remote.Address):
+		return "Connected directly over a private network"
+	}
+	return "Connected directly across the internet"
+}
+
+// cgnat is the shared address space of carrier-grade NAT and overlay
+// networks such as Tailscale (RFC 6598).
+var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// privateAddress reports a private (RFC 1918, ULA, or RFC 6598), loopback,
+// or link-local IP address. mDNS (.local) names only resolve locally.
+func privateAddress(addr string) bool {
+	if strings.HasSuffix(addr, ".local") {
+		return true
+	}
+	ip := net.ParseIP(addr)
+	return ip != nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || cgnat.Contains(ip))
 }

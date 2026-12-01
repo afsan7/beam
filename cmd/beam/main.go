@@ -59,6 +59,11 @@ type env struct {
 	tty            bool
 	// newPeer overrides network configuration (tests use loopback).
 	newPeer transfer.PeerFactory
+	// getenv reads the environment; nil means os.Getenv.
+	getenv func(string) string
+	// turnConfigured records whether a TURN relay was set, for the hint
+	// shown when a connection cannot be made.
+	turnConfigured bool
 }
 
 // errUsageShown exits with the usage status after usage was already printed.
@@ -94,9 +99,18 @@ func (e *env) run(ctx context.Context, args []string) int {
 		return exitDeclined
 	default:
 		fmt.Fprintf(e.stderr, "beam: %s\n", msg)
+		if (errors.Is(err, transfer.ErrConnectTimeout) || errors.Is(err, transfer.ErrReplyTimeout)) && !e.turnConfigured {
+			fmt.Fprint(e.stderr, connectHint)
+		}
 		return exitFailure
 	}
 }
+
+const connectHint = `hint: if the two machines cannot reach each other directly (strict firewalls,
+      some mobile or corporate networks), give either side a TURN relay with
+      --turn and --turn-user, or in the config file. 'beam config' shows the
+      settings in use.
+`
 
 func (e *env) dispatch(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -114,6 +128,8 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 		return e.send(ctx, args[1:])
 	case "receive", "recv":
 		return e.receive(ctx, args[1:])
+	case "config":
+		return e.config(args[1:])
 	}
 	return usagef("unknown command %q", args[0])
 }
@@ -132,10 +148,52 @@ func versionString() string {
 type common struct {
 	json           bool
 	quiet          bool
-	noSTUN         bool
-	stun           stringList
 	connectTimeout time.Duration
 	idleTimeout    time.Duration
+	net            netFlags
+}
+
+// netFlags are the network settings of every command that connects.
+type netFlags struct {
+	fs        *flag.FlagSet
+	config    string
+	stun      stringList
+	noSTUN    bool
+	turn      stringList
+	turnUser  string
+	relayOnly bool
+}
+
+func (n *netFlags) register(fs *flag.FlagSet) {
+	n.fs = fs
+	fs.StringVar(&n.config, "config", "", "config file (default "+defaultConfigPath()+")")
+	fs.Var(&n.stun, "stun", "STUN server URL (repeatable; default "+netconfig.DefaultSTUN+")")
+	fs.BoolVar(&n.noSTUN, "no-stun", false, "use no STUN server (local network only, unless a TURN relay is set)")
+	fs.Var(&n.turn, "turn", "TURN relay URL such as turn:turn.example.com:3478 (repeatable)")
+	fs.StringVar(&n.turnUser, "turn-user", "", "username for --turn relays; the password comes from "+netconfig.EnvTURNPassword)
+	fs.BoolVar(&n.relayOnly, "relay-only", false, "send everything through the TURN relay, never directly")
+}
+
+// overrides returns only the flags that were actually given.
+func (n *netFlags) overrides() netconfig.Overrides {
+	set := map[string]bool{}
+	n.fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	o := netconfig.Overrides{ConfigPath: n.config, STUN: n.stun, TURN: n.turn, TURNUser: n.turnUser}
+	if set["no-stun"] {
+		o.NoSTUN = &n.noSTUN
+	}
+	if set["relay-only"] {
+		o.RelayOnly = &n.relayOnly
+	}
+	return o
+}
+
+func defaultConfigPath() string {
+	p, err := netconfig.DefaultPath()
+	if err != nil {
+		return "none on this system"
+	}
+	return p
 }
 
 type stringList []string
@@ -147,8 +205,7 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.json, "json", false, "write newline-delimited JSON events to stdout")
 	fs.BoolVar(&c.quiet, "quiet", false, "print only errors")
 	fs.BoolVar(&c.quiet, "q", false, "shorthand for --quiet")
-	fs.BoolVar(&c.noSTUN, "no-stun", false, "use only local network addresses (no STUN server)")
-	fs.Var(&c.stun, "stun", "STUN server URL (repeatable; default "+netconfig.DefaultSTUN+")")
+	c.net.register(fs)
 	fs.DurationVar(&c.connectTimeout, "connect-timeout", transfer.DefaultConnectTimeout, "how long to wait for the connection after the codes are exchanged")
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", transfer.DefaultIdleTimeout, "fail if no data moves for this long")
 }
@@ -165,10 +222,36 @@ func (c *common) mode(tty bool) ui.Mode {
 	return ui.Plain
 }
 
-func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) transfer.Options {
+// loadNetwork resolves the network settings from flags, the environment, and
+// the config file, and prints any warnings.
+func (e *env) loadNetwork(n *netFlags) (netconfig.Loaded, error) {
+	getenv := e.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	l, err := netconfig.Load(n.overrides(), getenv)
+	if errors.Is(err, netconfig.ErrInvalid) {
+		return l, usageError{err.Error()}
+	}
+	if err != nil {
+		return l, err
+	}
+	// Shown even with --quiet: they can be about an exposed password.
+	for _, w := range l.Warnings {
+		fmt.Fprintf(e.stderr, "warning: %s\n", protocol.SanitizeText(w))
+	}
+	e.turnConfigured = len(l.TURN) > 0
+	return l, nil
+}
+
+func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) (transfer.Options, error) {
 	newPeer := e.newPeer
 	if newPeer == nil {
-		newPeer = netconfig.Config{STUN: c.stun, NoSTUN: c.noSTUN}.PeerFactory()
+		l, err := e.loadNetwork(&c.net)
+		if err != nil {
+			return transfer.Options{}, err
+		}
+		newPeer = l.PeerFactory()
 	}
 	return transfer.Options{
 		NewPeer:        newPeer,
@@ -176,8 +259,46 @@ func (e *env) options(c *common, rep transfer.Reporter, sig transfer.Signaler) t
 		Reporter:       rep,
 		ConnectTimeout: c.connectTimeout,
 		IdleTimeout:    c.idleTimeout,
-	}
+	}, nil
 }
+
+// config prints the network settings send and receive would use.
+func (e *env) config(args []string) error {
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	var n netFlags
+	n.register(fs)
+	fs.Usage = func() {
+		printCommandUsage(fs, "config [flags]", "Show the network settings send and receive would use, combining flags, environment variables, and the config file.")
+	}
+	rest, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return usagef("config: unexpected argument %q", rest[0])
+	}
+	l, err := e.loadNetwork(&n)
+	if err != nil {
+		return err
+	}
+	for _, line := range l.Describe() {
+		fmt.Fprintln(e.stdout, protocol.SanitizeText(line))
+	}
+	if !l.FileFound {
+		fmt.Fprint(e.stdout, configExample)
+	}
+	return nil
+}
+
+const configExample = `
+To keep settings, create that file, for example:
+  {
+    "stun": ["stun:stun.l.google.com:19302"],
+    "turn": [{"url": "turn:turn.example.com:3478", "username": "you", "password": "secret"}],
+    "relay_only": false
+  }
+`
 
 func (e *env) signaler(c *common, in *lineinput.Reader, rep ui.Reporter, peer string) *manual.Signaler {
 	sig := &manual.Signaler{Input: in, Out: e.stdout, Prompt: e.stderr, Peer: peer}
@@ -230,10 +351,11 @@ func (e *env) send(ctx context.Context, args []string) error {
 
 	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
 	in := lineinput.New(e.stdin)
-	sender := transfer.NewSender(plan, transfer.SenderOptions{
-		Options: e.options(&c, rep, e.signaler(&c, in, rep, "receiver")),
-		Lanes:   *lanes,
-	})
+	opts, err := e.options(&c, rep, e.signaler(&c, in, rep, "receiver"))
+	if err != nil {
+		return err
+	}
+	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: opts, Lanes: *lanes})
 	res, err := sender.Run(ctx)
 	rep.Finish(res, err)
 	return err
@@ -273,11 +395,11 @@ func (e *env) receive(ctx context.Context, args []string) error {
 		}
 		return askConsent(ctx, e.stderr, in, m)
 	}
-	receiver := transfer.NewReceiver(transfer.ReceiverOptions{
-		Options: e.options(&c, rep, e.signaler(&c, in, rep, "sender")),
-		Dir:     *out,
-		Confirm: confirm,
-	})
+	opts, err := e.options(&c, rep, e.signaler(&c, in, rep, "sender"))
+	if err != nil {
+		return err
+	}
+	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: opts, Dir: *out, Confirm: confirm})
 	res, err := receiver.Run(ctx)
 	rep.Finish(res, err)
 	return err
@@ -353,6 +475,7 @@ func printUsage(w io.Writer) {
 Usage:
   beam send [flags] <path>...    send files and folders
   beam receive [flags]           receive files into the current directory
+  beam config                    show the network settings in use
   beam version                   print the version
   beam help                      show this help
 
@@ -360,6 +483,12 @@ The sender prints an offer; paste it into the receiver. The receiver prints a
 reply; paste it back into the sender. Files move peer-to-peer, encrypted, and
 are checked with SHA-256 before they are saved. Existing files are never
 overwritten.
+
+Networks: Beam asks a public STUN server for each side's address. If the
+machines cannot reach each other directly, give either side a TURN relay:
+--turn and --turn-user, with the password in BEAM_TURN_PASSWORD, or the config
+file that 'beam config' shows. Flags beat environment variables, which beat
+the config file.
 
 Run 'beam send -h' or 'beam receive -h' for flags.
 `)
