@@ -58,18 +58,35 @@ type receiverRun struct {
 	// accepted is read on every lane message, so it is atomic.
 	accepted atomic.Bool
 
-	stateMu    sync.Mutex
-	manifest   protocol.Manifest
-	lanes      map[int]bool
-	conns      map[int]bool
-	rx         map[int]*rxFile
-	savedPaths []string
-	files      int
-	fileCount  int
+	stateMu  sync.Mutex
+	manifest protocol.Manifest
+	lanes    map[int]bool
+	conns    map[int]bool
+	// candidates carries each extra connection's trickled candidates from
+	// drive to the goroutine answering it; candidatesDone and
+	// candidateMsgs (drive only) enforce Last and
+	// protocol.MaxCandidateMessages.
+	candidates     map[int]chan protocol.Message
+	candidatesDone map[int]bool
+	candidateMsgs  map[int]int
+	rx             map[int]*rxFile
+	savedPaths     []string
+	files          int
+	fileCount      int
 
 	connWG      sync.WaitGroup
 	completed   chan struct{}
 	answerDelay time.Duration
+
+	// handlers tracks lane callbacks in progress, so Run can wait for them
+	// (pion does not) before recording what was saved. stopHandlers, set
+	// under handlerGate, turns new callbacks away.
+	handlerGate  sync.RWMutex
+	stopHandlers bool
+	handlers     sync.WaitGroup
+
+	// resumedBytes counts data already present from an earlier attempt.
+	resumedBytes int64
 
 	noResume bool
 	// prior is the state claimed from an earlier attempt, if any, and
@@ -114,11 +131,15 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 		confirm:     rcv.opts.Confirm,
 		lanes:       map[int]bool{},
 		conns:       map[int]bool{},
-		rx:          map[int]*rxFile{},
-		completed:   make(chan struct{}),
-		noResume:    rcv.opts.NoResume,
-		savedByID:   map[int]string{},
-		ready:       make(chan struct{}),
+
+		candidates:     map[int]chan protocol.Message{},
+		candidatesDone: map[int]bool{},
+		candidateMsgs:  map[int]int{},
+		rx:             map[int]*rxFile{},
+		completed:      make(chan struct{}),
+		noResume:       rcv.opts.NoResume,
+		savedByID:      map[int]string{},
+		ready:          make(chan struct{}),
 	}
 
 	var driver sync.WaitGroup
@@ -129,6 +150,17 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	s.close()
 	driver.Wait()
 	r.connWG.Wait()
+	// A lane may still be saving a file; let it finish so the record of
+	// what was saved is complete.
+	r.handlerGate.Lock()
+	r.stopHandlers = true
+	r.handlerGate.Unlock()
+	handled := make(chan struct{})
+	go func() { r.handlers.Wait(); close(handled) }()
+	select {
+	case <-handled:
+	case <-time.After(handlerWait): // e.g. a sync stuck on a dead network drive
+	}
 	keep := false
 	if s.err != nil {
 		keep = r.keepForResume()
@@ -145,6 +177,7 @@ func (rcv *Receiver) Run(ctx context.Context) (Result, error) {
 	return Result{
 		Files:    r.files,
 		Bytes:    r.manifest.Total,
+		Resumed:  r.resumedBytes,
 		Duration: time.Since(r.start),
 		Saved:    append([]string(nil), r.savedPaths...),
 	}, nil
@@ -161,17 +194,33 @@ func (r *receiverRun) setup(driver *sync.WaitGroup) error {
 	if err := r.pc.SetRemoteDescription(offer); err != nil {
 		return fmt.Errorf("applying the sender's offer: %w", err)
 	}
+	t, trickle := r.opts.Signaler.(Trickler)
+	if trickle {
+		r.connWG.Add(1)
+		go func() {
+			defer r.connWG.Done()
+			r.receiveCandidates(t, r.pc)
+		}()
+	}
 	r.rep.Status("Preparing connection")
 	answer, err := r.pc.CreateAnswer(nil)
 	if err != nil {
 		return fmt.Errorf("creating reply: %w", err)
 	}
-	if err := r.gather(r.pc, answer); err != nil {
+	answer, forward, err := r.describe(r.pc, answer, trickle, func(c []string, last bool) error {
+		return t.SendCandidates(r.ctx, c, last)
+	})
+	if err != nil {
 		return err
 	}
-	if err := r.opts.Signaler.Send(r.ctx, *r.pc.LocalDescription()); err != nil {
+	if err := r.opts.Signaler.Send(r.ctx, answer); err != nil {
 		return err
 	}
+	r.connWG.Add(1)
+	go func() {
+		defer r.connWG.Done()
+		forward()
+	}()
 	r.rep.Status("Connecting")
 	if err := r.waitConnected(true); err != nil {
 		return err
@@ -253,6 +302,9 @@ func (r *receiverRun) drive() error {
 	}
 	if err := checkReserved(manifest); err != nil {
 		return err
+	}
+	if err := checkLocalNames(manifest); err != nil {
+		return err // before asking, rather than failing partway
 	}
 
 	ok, err := r.confirm(r.ctx, manifest)
@@ -364,6 +416,10 @@ func (r *receiverRun) drive() error {
 				if err := r.acceptConnection(m); err != nil {
 					return err
 				}
+			case m.T == protocol.TypePeerCandidates:
+				if err := r.deliverCandidates(m); err != nil {
+					return err
+				}
 			case m.T == protocol.TypeDone && r.complete.Load():
 				// The last file was confirmed while this loop was waiting.
 				r.finish(nil)
@@ -390,6 +446,10 @@ func (r *receiverRun) acceptConnection(m protocol.Message) error {
 	if dup {
 		return fmt.Errorf("%w: repeated offer for connection %d", protocol.ErrProtocol, m.Conn)
 	}
+	// Created even if this connection is dropped below, so the sender's
+	// candidates for it still have somewhere to go.
+	candidates := make(chan protocol.Message, protocol.MaxCandidateMessages)
+	r.candidates[m.Conn] = candidates
 	pc, err := r.opts.NewPeer()
 	if err != nil {
 		return nil // optional; the sender carries on without it
@@ -412,17 +472,54 @@ func (r *receiverRun) acceptConnection(m protocol.Message) error {
 				return
 			}
 		}
+		// Candidates trickle over the control channel after the answer.
 		answer, err := pc.CreateAnswer(nil)
+		var forward func()
 		if err == nil {
-			err = r.gather(pc, answer)
+			answer, forward, err = r.describe(pc, answer, true, func(cands []string, last bool) error {
+				return r.sendControl(protocol.Message{T: protocol.TypePeerCandidates, Conn: m.Conn, Candidates: cands, Last: last})
+			})
 		}
 		if err == nil {
-			err = r.sendControl(protocol.Message{T: protocol.TypePeerAnswer, Conn: m.Conn, SDP: pc.LocalDescription().SDP})
+			err = r.sendControl(protocol.Message{T: protocol.TypePeerAnswer, Conn: m.Conn, SDP: answer.SDP})
 		}
 		if err != nil {
 			p.abandon()
+			return
+		}
+		r.connWG.Add(1)
+		go func() {
+			defer r.connWG.Done()
+			forward()
+		}()
+		for {
+			select {
+			case c := <-candidates:
+				addCandidates(pc, c.Candidates)
+				if c.Last {
+					return
+				}
+			case <-r.done:
+				return
+			}
 		}
 	}()
+	return nil
+}
+
+// deliverCandidates passes the sender's trickled candidates for an extra
+// connection to the goroutine answering it. They must follow its offer, end
+// with one marked Last, and stay within protocol.MaxCandidateMessages.
+func (r *receiverRun) deliverCandidates(m protocol.Message) error {
+	ch, ok := r.candidates[m.Conn]
+	if !ok || r.candidatesDone[m.Conn] {
+		return fmt.Errorf("%w: unexpected candidates for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	if r.candidateMsgs[m.Conn]++; r.candidateMsgs[m.Conn] > protocol.MaxCandidateMessages {
+		return fmt.Errorf("%w: too many candidate messages for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	r.candidatesDone[m.Conn] = m.Last
+	ch <- m // buffered for MaxCandidateMessages
 	return nil
 }
 
@@ -436,7 +533,7 @@ func (r *receiverRun) awaitDone() error {
 			case protocol.TypeDone:
 				r.finish(nil)
 				return nil
-			case protocol.TypePeerOffer:
+			case protocol.TypePeerOffer, protocol.TypePeerCandidates:
 				continue // too late to be useful
 			}
 			return fmt.Errorf("%w: expected done, got %q", protocol.ErrProtocol, m.T)
@@ -475,6 +572,14 @@ type inbound struct {
 
 func (in *inbound) onMessage(msg webrtc.DataChannelMessage) {
 	r := in.r
+	r.handlerGate.RLock()
+	if r.stopHandlers {
+		r.handlerGate.RUnlock()
+		return
+	}
+	r.handlers.Add(1)
+	r.handlerGate.RUnlock()
+	defer r.handlers.Done()
 	if r.finished() {
 		return
 	}
@@ -628,8 +733,9 @@ func (r *receiverRun) commit(e protocol.Entry, f *rxFile, ack bool) error {
 // sender. The transfer is marked complete before the last ack, so the
 // sender's done (which can only follow it) always finds it complete.
 func (r *receiverRun) saved(e protocol.Entry, dest string, ack bool) error {
+	shown := displayPath(dest) // the name on disk, which differs on Windows
 	r.stateMu.Lock()
-	r.savedPaths = append(r.savedPaths, dest)
+	r.savedPaths = append(r.savedPaths, shown)
 	r.savedByID[e.ID] = dest
 	r.files++
 	last := r.files == r.fileCount
@@ -642,7 +748,7 @@ func (r *receiverRun) saved(e protocol.Entry, dest string, ack bool) error {
 			return err
 		}
 	}
-	r.rep.FileDone(e, dest)
+	r.rep.FileDone(e, shown)
 	return nil
 }
 
@@ -708,7 +814,7 @@ func (r *receiverRun) placeFolders(m protocol.Manifest, prior *resumeState) ([]s
 				r.placedMu.Unlock()
 				placed = true
 				if i > 0 {
-					notices = append(notices, fmt.Sprintf("A folder named %s already exists here; saving the incoming one as %s", protocol.SanitizeText(top), protocol.SanitizeText(name)))
+					notices = append(notices, fmt.Sprintf("A folder named %s already exists here; saving the incoming one as %s", protocol.SanitizeText(displayPath(top)), protocol.SanitizeText(displayPath(name))))
 				}
 			}
 		}

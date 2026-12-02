@@ -254,9 +254,15 @@ func (r *textReporter) Finish(res transfer.Result, err error) {
 	if r.sending {
 		verb = "Sent"
 	}
-	line := fmt.Sprintf("%s %s, %s in %s", verb, Plural(res.Files, "file"), FormatBytes(res.Bytes), res.Duration.Round(10*time.Millisecond))
-	if s := rate(res.Bytes, res.Duration); s != "" && res.Bytes > 0 {
-		line += " (" + s + ")"
+	line := fmt.Sprintf("%s %s, %s", verb, Plural(res.Files, "file"), FormatBytes(res.Bytes))
+	if res.Resumed > 0 {
+		line += fmt.Sprintf(" (%s of it from an earlier attempt)", FormatBytes(res.Resumed))
+	}
+	line += " in " + res.Duration.Round(10*time.Millisecond).String()
+	if moved := res.Bytes - res.Resumed; moved > 0 {
+		if s := rate(moved, res.Duration); s != "" {
+			line += " (" + s + ")"
+		}
 	}
 	fmt.Fprintln(r.w, line)
 }
@@ -281,6 +287,7 @@ type event struct {
 	Files   int     `json:"files,omitempty"`
 	Bytes   int64   `json:"bytes,omitempty"`
 	Total   int64   `json:"total,omitempty"`
+	Resumed int64   `json:"resumed,omitempty"`
 	Seconds float64 `json:"seconds,omitempty"`
 }
 
@@ -339,5 +346,5 @@ func (r *jsonReporter) Finish(res transfer.Result, err error) {
 		r.emit(event{Event: "error", Message: err.Error()})
 		return
 	}
-	r.emit(event{Event: "done", Files: res.Files, Bytes: res.Bytes, Seconds: res.Duration.Seconds()})
+	r.emit(event{Event: "done", Files: res.Files, Bytes: res.Bytes, Resumed: res.Resumed, Seconds: res.Duration.Seconds()})
 }

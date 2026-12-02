@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,7 +98,7 @@ func runCLIPair(t *testing.T, ctx context.Context, sendArgs, recvArgs []string, 
 	var sres, rres cliRun
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); sres.code = sEnv.run(ctx, append([]string{"send"}, sendArgs...)) }()
+	go func() { defer wg.Done(); sres.code = sEnv.run(ctx, append([]string{"send", "--manual"}, sendArgs...)) }()
 	go func() { defer wg.Done(); rres.code = rEnv.run(ctx, append([]string{"receive"}, recvArgs...)) }()
 
 	offer := sOut.next(t)
@@ -219,7 +220,7 @@ func TestCLIInterruptDuringConsent(t *testing.T) {
 	sEnv := &env{stdin: sIn, stdout: sOut, stderr: &sErr, newPeer: netconfig.Loopback()}
 	rEnv := &env{stdin: rIn, stdout: rOut, stderr: &rErr, newPeer: netconfig.Loopback()}
 	codes := make(chan int, 2)
-	go func() { codes <- sEnv.run(context.Background(), []string{"send", src}) }()
+	go func() { codes <- sEnv.run(context.Background(), []string{"send", "--manual", src}) }()
 	go func() { codes <- rEnv.run(ctx, []string{"receive", "--out", t.TempDir()}) }()
 	offer := sOut.next(t)
 	go func() { _, _ = io.WriteString(rInW, offer+"\n") }()
@@ -263,6 +264,10 @@ func TestCLIUsageErrors(t *testing.T) {
 		{"send", "--nope", file},
 		{"receive", "extra"},
 		{"receive", "--out", file},
+		{"send", "--connect-timeout", "0", file},
+		{"send", "--idle-timeout", "-1s", file},
+		{"receive", "--connect-timeout", "0s", "--out", dir},
+		{"receive", "--idle-timeout", "0", "--out", dir},
 	}
 	for _, args := range cases {
 		var stderr bytes.Buffer
@@ -312,7 +317,7 @@ func TestBinarySignalHandling(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	cmd := exec.Command(bin, "send", "--no-stun", writeSource(t, "a", "x"))
+	cmd := exec.Command(bin, "send", "--manual", "--no-stun", writeSource(t, "a", "x"))
 	stdin, _ := cmd.StdinPipe()
 	defer stdin.Close()
 	stdout, _ := cmd.StdoutPipe()
@@ -496,7 +501,6 @@ func TestCLIPairingCode(t *testing.T) {
 
 func TestCLIPairingUsageErrors(t *testing.T) {
 	cases := [][]string{
-		{"receive", "7-anchor-badge"},                        // no server
 		{"receive", "--server", "ws://x", "not-a-code"},      // bad code
 		{"receive", "--server", "ftp://x", "7-anchor-badge"}, // bad server address
 		{"receive", "--server", "ws://x", "7-anchor-badge", "extra"},
@@ -566,5 +570,76 @@ func TestStoppingServerEndsWaitingCodes(t *testing.T) {
 	}
 	if code := <-done; code != exitOK {
 		t.Fatalf("beam server exited %d", code)
+	}
+}
+
+func TestCLIPairingFailuresInJSON(t *testing.T) {
+	server := startPairingServer(t)
+	var stdout bytes.Buffer
+	e := &env{stdin: strings.NewReader(""), stdout: &stdout, stderr: io.Discard, newPeer: netconfig.Loopback()}
+	if code := e.run(context.Background(), []string{"receive", "--json", "--server", server, "7-anchor-badge"}); code != exitFailure {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(stdout.String(), `"event":"error"`) {
+		t.Fatalf("no error event on stdout: %q", stdout.String())
+	}
+}
+
+func TestCLIUnresponsivePairingServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // accept, then say nothing
+		}
+	}()
+	var stderr syncBuffer
+	e := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr, newPeer: netconfig.Loopback()}
+	start := time.Now()
+	code := e.run(context.Background(), []string{"send", "--connect-timeout", "1s", "--server", "ws://" + ln.Addr().String(), writeSource(t, "f", "x")})
+	if code != exitFailure || !strings.Contains(stderr.String(), "did not answer within 1s") {
+		t.Fatalf("exit %d:\n%s", code, stderr.String())
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("gave up after %v", d)
+	}
+}
+
+// TestCLIPairedReceiverUsesConnectTimeout pairs through the server but gives
+// the receiver no network path, and checks it gives up after
+// --connect-timeout (not the 10-minute paste wait) with the TURN hint.
+func TestCLIPairedReceiverUsesConnectTimeout(t *testing.T) {
+	server := startPairingServer(t)
+	noPath := func() (*webrtc.PeerConnection, error) {
+		s := webrtc.SettingEngine{}
+		s.SetInterfaceFilter(func(string) bool { return false }) // no candidates at all
+		s.SetICETimeouts(5*time.Second, 0, 2*time.Second)
+		return webrtc.NewAPI(webrtc.WithSettingEngine(s)).NewPeerConnection(webrtc.Configuration{})
+	}
+	codes := make(chan string, 1)
+	sender := &env{stdin: strings.NewReader(""), stdout: &lineWriter{lines: codes}, stderr: io.Discard, newPeer: noPath}
+	go sender.run(context.Background(), []string{"send", "--connect-timeout", "2s", "--server", server, writeSource(t, "f", "x")})
+	var code string
+	select {
+	case code = <-codes:
+	case <-time.After(cliTimeout):
+		t.Fatal("no code")
+	}
+	var stderr syncBuffer
+	receiver := &env{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr, newPeer: noPath}
+	start := time.Now()
+	exit := receiver.run(context.Background(), []string{"receive", "--connect-timeout", "2s", "--server", server, "-y", "--out", t.TempDir(), code})
+	if d := time.Since(start); d > 20*time.Second {
+		t.Fatalf("receiver waited %v", d)
+	}
+	if exit != exitFailure || !strings.Contains(stderr.String(), "timed out connecting") || !strings.Contains(stderr.String(), "TURN relay") {
+		t.Fatalf("exit %d:\n%s", exit, stderr.String())
 	}
 }

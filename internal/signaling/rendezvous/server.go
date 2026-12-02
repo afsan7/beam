@@ -28,6 +28,10 @@ type ServerOptions struct {
 	// PerMinute bounds new connections per client (an IPv4 address or an
 	// IPv6 /64). Default 60.
 	PerMinute int
+	// LocalHostsOnly lets only clients on this computer (loopback) open
+	// codes or wait at a mailbox; others may only join. Beam sets it when it
+	// runs a server for the local network inside a transfer.
+	LocalHostsOnly bool
 	// TrustProxy takes the client address from the last X-Forwarded-For
 	// entry, as appended by a reverse proxy in front of the server.
 	TrustProxy bool
@@ -46,9 +50,10 @@ type Server struct {
 
 	mu        sync.Mutex
 	waiting   map[int]*room
-	recent    []spent     // spent nameplates, oldest first
-	recentSet map[int]int // how many times each is in recent
-	lastSweep time.Time   // of the rate limiter
+	meeting   map[string]*room // saved pairs waiting at a mailbox
+	recent    []spent          // spent nameplates, oldest first
+	recentSet map[int]int      // how many times each is in recent
+	lastSweep time.Time        // of the rate limiter
 	clients   map[string]*bucket
 	conns     int
 }
@@ -81,6 +86,7 @@ type conn struct {
 
 // room is one code: its host, and the guest once one joins.
 type room struct {
+	role    string        // at a mailbox, the waiting side's role
 	guest   chan conn     // receives the guest, at most once
 	done    chan struct{} // closed when the host's handler returns
 	relayed bool          // set by the host before done closes
@@ -108,7 +114,7 @@ func NewServer(opts ServerOptions) *Server {
 	if opts.PerMinute <= 0 {
 		opts.PerMinute = 60
 	}
-	return &Server{opts: opts, waiting: map[int]*room{}, recentSet: map[int]int{}, clients: map[string]*bucket{}}
+	return &Server{opts: opts, waiting: map[int]*room{}, meeting: map[string]*room{}, recentSet: map[int]int{}, clients: map[string]*bucket{}}
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -158,11 +164,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.fail(ctx, c, errVersion, fmt.Sprintf("this server speaks rendezvous protocol %d; update Beam", Version))
 		return
 	}
+	mayHost := !s.opts.LocalHostsOnly || loopback(r.RemoteAddr)
 	switch first.Op {
 	case opOpen:
+		if !mayHost {
+			s.fail(ctx, c, errRequest, "this server only opens codes for its own computer")
+			return
+		}
 		s.host(ctx, conn{c, in})
 	case opJoin:
 		s.join(ctx, conn{c, in}, first.Nameplate)
+	case opMeet:
+		s.meet(ctx, conn{c, in}, first.Mailbox, first.Role, mayHost)
 	default:
 		s.fail(ctx, c, errRequest, "unexpected request")
 	}
@@ -182,7 +195,14 @@ func (s *Server) host(ctx context.Context, h conn) {
 		return
 	}
 	s.logf("code %d opened", n)
+	s.await(ctx, h, rm, func() bool { return s.claimed(n, rm) }, fmt.Sprintf("code %d", n), "the code expired before anyone used it")
+}
 
+// await keeps host h waiting in room rm until a guest arrives, then
+// relays. On timeout, claimed reports whether a guest took the room just
+// now (and otherwise withdraws it); expired tells the host why it waited
+// in vain.
+func (s *Server) await(ctx context.Context, h conn, rm *room, claimed func() bool, name, expired string) {
 	timer := time.NewTimer(s.opts.WaitTimeout)
 	defer timer.Stop()
 	ping := time.NewTicker(keepalive)
@@ -190,7 +210,7 @@ func (s *Server) host(ctx context.Context, h conn) {
 	for {
 		select {
 		case g := <-rm.guest:
-			s.logf("code %d paired", n)
+			s.logf("%s paired", name)
 			rm.relayed = true
 			s.relay(ctx, h, g)
 			return
@@ -203,11 +223,11 @@ func (s *Server) host(ctx context.Context, h conn) {
 			_ = h.c.Ping(pctx)
 			cancel()
 		case <-timer.C:
-			if s.claimed(n, rm) {
-				continue // a receiver joined just now; its guest is on the way
+			if claimed() {
+				continue // a guest joined just now and is on the way
 			}
-			s.fail(ctx, h.c, errExpired, "the code expired before anyone used it")
-			s.logf("code %d expired", n)
+			s.fail(ctx, h.c, errExpired, expired)
+			s.logf("%s expired", name)
 			return
 		case <-ctx.Done():
 			return
@@ -228,14 +248,75 @@ func (s *Server) join(ctx context.Context, g conn, n int) {
 		s.fail(ctx, g.c, errUnknownCode, "no such code: it may have expired or already been used")
 		return
 	}
-	rm.guest <- g // buffered, and only one join can reach a room
+	s.enter(ctx, g, rm, "the sender left before you joined")
+}
+
+// enter hands guest g to room rm and waits for the session to end.
+func (s *Server) enter(ctx context.Context, g conn, rm *room, gone string) {
+	rm.guest <- g // buffered, and only one guest can reach a room
 	select {
 	case <-rm.done:
 		if !rm.relayed {
-			s.fail(ctx, g.c, errUnknownCode, "the sender left before you joined")
+			s.fail(ctx, g.c, errUnknownCode, gone)
 		}
 	case <-ctx.Done():
 	}
+}
+
+// meet brings together the two devices of a saved pair at mailbox id: the
+// first to arrive waits, and the second joins it if it has the other role
+// (a sender meets only a receiver). Ids come from secrets only the pair
+// knows, so no quarantine is needed, and a mailbox is free again once its
+// session ends.
+func (s *Server) meet(ctx context.Context, c conn, id, role string, mayHost bool) {
+	if !validMailbox(id) || (role != roleSend && role != roleReceive) {
+		s.fail(ctx, c.c, errRequest, "invalid mailbox or role")
+		return
+	}
+	s.mu.Lock()
+	rm := s.meeting[id]
+	hosting := false
+	switch {
+	case rm != nil && rm.role == role:
+		s.mu.Unlock()
+		s.fail(ctx, c.c, errBusy, "someone with the same role is already waiting there")
+		return
+	case rm != nil:
+		delete(s.meeting, id)
+	case !mayHost:
+	case len(s.waiting)+len(s.meeting) >= s.opts.MaxWaiting:
+		s.mu.Unlock()
+		s.fail(ctx, c.c, errBusy, "the server is busy; try again later")
+		return
+	default:
+		rm = &room{role: role, guest: make(chan conn, 1), done: make(chan struct{})}
+		s.meeting[id] = rm
+		hosting = true
+	}
+	s.mu.Unlock()
+	if rm == nil {
+		s.fail(ctx, c.c, errUnknownCode, "the other device is not waiting")
+		return
+	}
+	if !hosting {
+		s.enter(ctx, c, rm, "the other device left before you arrived")
+		return
+	}
+	defer close(rm.done)
+	withdraw := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.meeting[id] == rm {
+			delete(s.meeting, id)
+			return false
+		}
+		return true
+	}
+	defer withdraw()
+	if write(ctx, c.c, frame{Op: opOpened, Mailbox: id}) != nil {
+		return
+	}
+	s.await(ctx, c, rm, withdraw, "a mailbox", "the other device did not come before the wait ran out")
 }
 
 // claimed reports whether a receiver has taken room rm (so it is no longer
@@ -297,7 +378,7 @@ func (s *Server) relay(ctx context.Context, h, g conn) {
 func (s *Server) allocate(rm *room) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.waiting) >= s.opts.MaxWaiting {
+	if len(s.waiting)+len(s.meeting) >= s.opts.MaxWaiting {
 		return 0, errors.New("the server is busy; try again later")
 	}
 	s.expire(time.Now())
@@ -418,6 +499,13 @@ func (s *Server) allow(ip string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// loopback reports whether a request's remote address is on this computer.
+// It ignores proxy headers: only the connection's own address counts.
+func loopback(remote string) bool {
+	ip := parseIP(remote)
+	return ip != nil && ip.IsLoopback()
 }
 
 // parseIP accepts "1.2.3.4", "1.2.3.4:5", "[::1]" and "[::1]:5".

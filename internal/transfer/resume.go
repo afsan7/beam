@@ -77,18 +77,28 @@ func (s *Store) BeginSession(key string, resume bool) (*resumeState, error) {
 	s.sweep()
 	session := StagingDir + "/" + key
 	f, err := s.lockSession(session, true)
-	if errors.Is(err, errNoLocking) {
+	switch {
+	case errors.Is(err, errNoLocking):
+		// No locks here: use an unlocked folder of our own, never resumed
+		// (release removes it).
 		s.lockErr = err
-	} else if err != nil {
-		return nil, err
-	}
-	if f == nil {
-		// Busy, or locks are unsupported here: use a folder of our own,
-		// which is never resumed.
 		session = StagingDir + "/" + key + "-" + randomSuffix()
-		f, err = s.lockSession(session, true)
-		if err != nil && !errors.Is(err, errNoLocking) {
+		if err := s.root.MkdirAll(localPath(session), 0o700); err != nil {
+			return nil, fmt.Errorf("%w: creating session folder: %v", errWrite, err)
+		}
+		s.session = session
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case f == nil:
+		// Another receiver is using it: use a folder of our own, never
+		// resumed.
+		session = StagingDir + "/" + key + "-" + randomSuffix()
+		if f, err = s.lockSession(session, true); err != nil {
 			return nil, err
+		}
+		if f == nil {
+			return nil, fmt.Errorf("%w: could not lock a new session folder", errWrite)
 		}
 		s.session, s.lockF = session, f
 		return nil, nil
@@ -117,16 +127,23 @@ func (s *Store) BeginSession(key string, resume bool) (*resumeState, error) {
 func (s *Store) lockSession(session string, create bool) (*os.File, error) {
 	name := localPath(session + "/" + lockFile)
 	for range 3 {
+		madeDir, madeFile := false, false
 		if create {
-			if err := s.root.MkdirAll(localPath(session), 0o700); err != nil {
-				return nil, fmt.Errorf("%w: creating session folder: %v", errWrite, err)
+			if _, err := s.root.Lstat(localPath(session)); errors.Is(err, fs.ErrNotExist) {
+				if err := s.root.MkdirAll(localPath(session), 0o700); err != nil {
+					return nil, fmt.Errorf("%w: creating session folder: %v", errWrite, err)
+				}
+				madeDir = true
 			}
 		}
-		flags := os.O_RDWR
-		if create {
-			flags |= os.O_CREATE
+		f, err := s.root.OpenFile(name, os.O_RDWR, 0)
+		if errors.Is(err, fs.ErrNotExist) && create {
+			f, err = s.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+			madeFile = err == nil
+			if errors.Is(err, fs.ErrExist) {
+				continue // someone else just made it; open theirs
+			}
 		}
-		f, err := s.root.OpenFile(name, flags, 0o600)
 		if err != nil {
 			if create {
 				return nil, fmt.Errorf("%w: opening session lock: %v", errWrite, err)
@@ -135,7 +152,15 @@ func (s *Store) lockSession(session string, create bool) (*os.File, error) {
 		}
 		ok, err := tryLock(f)
 		if err != nil {
+			// Locks are unsupported here. Undo only what this call made:
+			// an existing lock file may be another machine's.
 			f.Close()
+			if madeFile {
+				_ = s.root.Remove(name)
+			}
+			if madeDir {
+				_ = s.root.Remove(localPath(session)) // only if empty
+			}
 			return nil, fmt.Errorf("%w: %v", errNoLocking, err)
 		}
 		if !ok {
@@ -516,6 +541,7 @@ func (r *receiverRun) resume(m protocol.Manifest, prior *resumeState, offers []p
 			}
 		}
 	}
+	r.resumedBytes = resumedBytes
 	if resumedBytes > 0 {
 		r.rep.Notice(fmt.Sprintf("Resuming: %s was already here", formatBytes(resumedBytes)))
 		r.rep.Progress(resumedBytes)
@@ -590,10 +616,14 @@ func (r *receiverRun) keepForResume() bool {
 	r.stateMu.Unlock()
 
 	kept := keptBytes(m, st)
-	if kept == 0 || r.store.SaveState(st) != nil {
+	if len(st.Files) == 0 || r.store.SaveState(st) != nil {
 		return false
 	}
-	r.rep.Notice(fmt.Sprintf("Kept %s already received. Send the same files again within %d days to resume (receive with --no-resume to start over).", formatBytes(kept), int(KeepFor.Hours()/24)))
+	what := formatBytes(kept) + " already received"
+	if kept == 0 {
+		what = "a record of the files already saved"
+	}
+	r.rep.Notice(fmt.Sprintf("Kept %s. Send the same files again within %d days to resume (receive with --no-resume to start over).", what, int(KeepFor.Hours()/24)))
 	return true
 }
 
@@ -692,6 +722,7 @@ func (r *senderRun) resume(offers []protocol.ResumeOffer) (int, error) {
 			done++
 		}
 	}
+	r.resumedBytes = bytes
 	if bytes > 0 {
 		r.rep.Notice(fmt.Sprintf("Resuming: the receiver already has %s", formatBytes(bytes)))
 		r.rep.Progress(bytes)

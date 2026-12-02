@@ -28,6 +28,21 @@ var (
 	// ErrCodeBurned means someone tried a wrong code, so the sender's code
 	// can no longer be used.
 	ErrCodeBurned = errors.New("someone entered a wrong code, so this code no longer works; run beam send again for a new one")
+	// ErrNotPaired means the other device of a saved pair did not prove it
+	// holds the same secret: it may have removed this device, or someone
+	// else reached the mailbox.
+	ErrNotPaired = errors.New("the other device did not recognize this one; it may have removed the pairing (pair again with beam pair)")
+	// ErrNotWaiting means a local-network server had nobody waiting at the
+	// mailbox.
+	ErrNotWaiting = errors.New("the other device is not waiting")
+	// ErrBusy means another client with the same role is already waiting at
+	// the mailbox, or the other device is busy with another transfer.
+	ErrBusy = errors.New("the other device is busy with another transfer")
+	// ErrWaitExpired means the server stopped a wait at a mailbox after its
+	// time limit; wait again to keep waiting.
+	ErrWaitExpired = errors.New("the wait at the pairing server ran out")
+	// ErrOldServer means the pairing server predates saved devices.
+	ErrOldServer = errors.New("this pairing server is too old for saved devices; update beam server")
 )
 
 // confirmation is the first sealed message each side sends; decrypting it
@@ -113,6 +128,10 @@ func Open(ctx context.Context, addr string) (*Host, error) {
 // Code is what the receiver types.
 func (h *Host) Code() string { return h.code }
 
+// Nameplate is the number at the start of the code: the only part of it
+// the server, or the local network, ever sees.
+func (h *Host) Nameplate() int { return h.nameplate }
+
 // pair waits for the receiver, then runs the key exchange. It runs once;
 // later calls return the same result.
 func (h *Host) pair(ctx context.Context) (*Channel, error) {
@@ -131,42 +150,92 @@ func (h *Host) pair(ctx context.Context) (*Channel, error) {
 }
 
 func (h *Host) handshake(ctx context.Context) (*Channel, error) {
-	f, err := recv(ctx, h.ws)
-	if err != nil {
+	if err := awaitPaired(ctx, h.ws); err != nil {
 		return nil, err
+	}
+	return hostKeys(ctx, h.ws, h.code, contextInfo(h.nameplate), ErrCodeBurned)
+}
+
+// Wait waits for the receiver to join and complete the key exchange.
+func (h *Host) Wait(ctx context.Context) (*Channel, error) { return h.pair(ctx) }
+
+// awaitPaired reads the server's word that the other side has arrived.
+func awaitPaired(ctx context.Context, ws *websocket.Conn) error {
+	f, err := recv(ctx, ws)
+	if err != nil {
+		return err
 	}
 	if f.Op != opPaired {
-		return nil, fmt.Errorf("unexpected reply from the pairing server")
+		return fmt.Errorf("unexpected reply from the pairing server")
 	}
-	msgA, state, err := cpace.Start(h.code, contextInfo(h.nameplate))
+	return nil
+}
+
+// hostKeys runs the key exchange as the side that waited, with password
+// (the code, or a saved pair's secret), and checks the other side's
+// confirmation. A mismatch fails with wrong, after telling the other side.
+func hostKeys(ctx context.Context, ws *websocket.Conn, password string, ci *cpace.ContextInfo, wrong error) (*Channel, error) {
+	msgA, state, err := cpace.Start(password, ci)
 	if err != nil {
 		return nil, err
 	}
-	if err := send(ctx, h.ws, frame{Op: opMsg, Body: msgA}); err != nil {
+	if err := send(ctx, ws, frame{Op: opMsg, Body: msgA}); err != nil {
 		return nil, err
 	}
-	msgB, err := recvMsg(ctx, h.ws)
+	msgB, err := recvMsg(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
 	key, err := state.Finish(msgB)
 	if err != nil {
-		return nil, ErrCodeBurned // a malformed reply; the code is spent
+		return nil, wrong // a malformed reply; the code is spent
 	}
-	ch, err := newChannel(h.ws, key, true)
+	ch, err := newChannel(ws, key, true)
 	if err != nil {
 		return nil, err
 	}
-	// The receiver confirms first; a wrong code fails here.
+	// The joining side confirms first; a wrong code fails here.
 	got, err := ch.open(ctx)
 	if errors.Is(err, errAuth) || (err == nil && !bytes.Equal(got, confirmation)) {
-		_ = send(ctx, h.ws, frame{Op: opMsg, Body: mismatch})
-		return nil, ErrCodeBurned
+		_ = send(ctx, ws, frame{Op: opMsg, Body: mismatch})
+		return nil, wrong
 	}
 	if err != nil {
 		return nil, err
 	}
 	if err := ch.seal(ctx, confirmation); err != nil {
+		return nil, err
+	}
+	return ch, nil
+}
+
+// guestKeys runs the key exchange as the side that joined.
+func guestKeys(ctx context.Context, ws *websocket.Conn, password string, ci *cpace.ContextInfo, wrong error) (*Channel, error) {
+	msgA, err := recvMsg(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	msgB, key, err := cpace.Exchange(password, ci, msgA)
+	if err != nil {
+		return nil, fmt.Errorf("pairing failed: %w", err)
+	}
+	if err := send(ctx, ws, frame{Op: opMsg, Body: msgB}); err != nil {
+		return nil, err
+	}
+	ch, err := newChannel(ws, key, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.seal(ctx, confirmation); err != nil {
+		return nil, err
+	}
+	// A host with a different password answers with a message that does
+	// not authenticate.
+	got, err := ch.open(ctx)
+	if errors.Is(err, errAuth) || (err == nil && !bytes.Equal(got, confirmation)) {
+		return nil, wrong
+	}
+	if err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -188,6 +257,25 @@ func (h *Host) Receive(ctx context.Context) (webrtc.SessionDescription, error) {
 		return webrtc.SessionDescription{}, err
 	}
 	return ch.Receive(ctx)
+}
+
+// SendCandidates waits for the receiver to join, then sends candidates.
+func (h *Host) SendCandidates(ctx context.Context, candidates []string, last bool) error {
+	ch, err := h.pair(ctx)
+	if err != nil {
+		return err
+	}
+	return ch.SendCandidates(ctx, candidates, last)
+}
+
+// ReceiveCandidates waits for the receiver to join, then returns its next
+// candidates.
+func (h *Host) ReceiveCandidates(ctx context.Context) ([]string, bool, error) {
+	ch, err := h.pair(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return ch.ReceiveCandidates(ctx)
 }
 
 // Close ends the session with the server.
@@ -216,7 +304,7 @@ func join(ctx context.Context, ws *websocket.Conn, code string, nameplate int) (
 	if err := send(ctx, ws, frame{Op: opJoin, Version: Version, Nameplate: nameplate}); err != nil {
 		return nil, err
 	}
-	f, err := recv(ctx, ws)
+	err := awaitPaired(ctx, ws)
 	var serverErr *serverError
 	if errors.As(err, &serverErr) && serverErr.code == errUnknownCode {
 		return nil, ErrWrongCode
@@ -224,37 +312,73 @@ func join(ctx context.Context, ws *websocket.Conn, code string, nameplate int) (
 	if err != nil {
 		return nil, err
 	}
-	if f.Op != opPaired {
-		return nil, fmt.Errorf("unexpected reply from the pairing server")
+	return guestKeys(ctx, ws, code, contextInfo(nameplate), ErrWrongCode)
+}
+
+// Meet meets the other device of a saved pair at mailbox on the server at
+// addr, and runs the key exchange with their shared secret. sending is this
+// side's role: the server pairs a sender only with a receiver. Whoever
+// arrives first waits for the other, until ctx ends; waiting, if not nil, is
+// called once when this side starts to wait.
+func Meet(ctx context.Context, addr, mailbox string, secret []byte, sending bool, waiting func()) (*Channel, error) {
+	if !validMailbox(mailbox) || len(secret) == 0 {
+		return nil, errors.New("rendezvous: invalid mailbox or secret")
 	}
-	msgA, err := recvMsg(ctx, ws)
+	ws, err := dial(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	msgB, key, err := cpace.Exchange(code, contextInfo(nameplate), msgA)
+	ch, err := meet(ctx, ws, mailbox, secret, sending, waiting)
 	if err != nil {
-		return nil, fmt.Errorf("pairing failed: %w", err)
-	}
-	if err := send(ctx, ws, frame{Op: opMsg, Body: msgB}); err != nil {
-		return nil, err
-	}
-	ch, err := newChannel(ws, key, false)
-	if err != nil {
-		return nil, err
-	}
-	if err := ch.seal(ctx, confirmation); err != nil {
-		return nil, err
-	}
-	// A sender with a different code answers with a message that does not
-	// authenticate.
-	got, err := ch.open(ctx)
-	if errors.Is(err, errAuth) || (err == nil && !bytes.Equal(got, confirmation)) {
-		return nil, ErrWrongCode
-	}
-	if err != nil {
+		ws.CloseNow()
 		return nil, err
 	}
 	return ch, nil
+}
+
+func meet(ctx context.Context, ws *websocket.Conn, mailbox string, secret []byte, sending bool, waiting func()) (*Channel, error) {
+	role := roleReceive
+	if sending {
+		role = roleSend
+	}
+	if err := send(ctx, ws, frame{Op: opMeet, Version: Version, Mailbox: mailbox, Role: role}); err != nil {
+		return nil, err
+	}
+	f, err := recv(ctx, ws)
+	var serverErr *serverError
+	if errors.As(err, &serverErr) {
+		switch serverErr.code {
+		case errUnknownCode:
+			return nil, ErrNotWaiting
+		case errBusy:
+			return nil, ErrBusy
+		case errRequest:
+			return nil, ErrOldServer
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	ci := cpace.NewContextInfo("beam-device-host", "beam-device-guest", fmt.Appendf(nil, "beam-rendezvous-v%d mailbox=%s", Version, mailbox))
+	switch f.Op {
+	case opPaired:
+		return guestKeys(ctx, ws, string(secret), ci, ErrNotPaired)
+	case opOpened:
+		if f.Mailbox != mailbox {
+			return nil, fmt.Errorf("unexpected reply from the pairing server")
+		}
+		if waiting != nil {
+			waiting()
+		}
+		if err := awaitPaired(ctx, ws); err != nil {
+			if errors.As(err, &serverErr) && serverErr.code == errExpired {
+				return nil, ErrWaitExpired
+			}
+			return nil, err
+		}
+		return hostKeys(ctx, ws, string(secret), ci, ErrNotPaired)
+	}
+	return nil, fmt.Errorf("unexpected reply from the pairing server")
 }
 
 // contextInfo binds the key exchange to Beam, the protocol version, and the
@@ -266,6 +390,7 @@ func contextInfo(nameplate int) *cpace.ContextInfo {
 // Channel is an encrypted, authenticated message channel through the server.
 type Channel struct {
 	ws        *websocket.Conn
+	secret    []byte // for saving the other device; see PairingSecret
 	sendAEAD  cipher.AEAD
 	recvAEAD  cipher.AEAD
 	sendN     uint64
@@ -295,7 +420,11 @@ func newChannel(ws *websocket.Conn, key []byte, host bool) (*Channel, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Channel{ws: ws, sendAEAD: sendAEAD, recvAEAD: recvAEAD}, nil
+	secret, err := hkdf.Key(sha256.New, key, nil, "beam device pairing secret v1", 32)
+	if err != nil {
+		return nil, err
+	}
+	return &Channel{ws: ws, secret: secret, sendAEAD: sendAEAD, recvAEAD: recvAEAD}, nil
 }
 
 func (c *Channel) seal(ctx context.Context, plaintext []byte) error {
@@ -324,9 +453,26 @@ func (c *Channel) open(ctx context.Context) ([]byte, error) {
 	return plaintext, nil
 }
 
+// ErrIncompatible means the other side runs a version of Beam whose
+// signaling does not match this one's.
+var ErrIncompatible = errors.New("the other side runs an incompatible version of Beam; update both sides")
+
+// descFormat marks descriptions sent without candidates, which follow in
+// candidate messages. Descriptions from older clients have no format; they
+// never read trickled candidates, so pairing with one fails at once rather
+// than as a connection timeout. The server relays both alike.
+const descFormat = 2
+
+// description is the message that carries a session description.
+type description struct {
+	Type   webrtc.SDPType `json:"type"`
+	SDP    string         `json:"sdp"`
+	Format int            `json:"format"`
+}
+
 // Send seals desc and sends it to the peer.
 func (c *Channel) Send(ctx context.Context, desc webrtc.SessionDescription) error {
-	data, err := json.Marshal(desc)
+	data, err := json.Marshal(description{Type: desc.Type, SDP: desc.SDP, Format: descFormat})
 	if err != nil {
 		return err
 	}
@@ -335,15 +481,163 @@ func (c *Channel) Send(ctx context.Context, desc webrtc.SessionDescription) erro
 
 // Receive returns the peer's next description.
 func (c *Channel) Receive(ctx context.Context) (webrtc.SessionDescription, error) {
-	var desc webrtc.SessionDescription
 	data, err := c.open(ctx)
 	if err != nil {
-		return desc, err
+		return webrtc.SessionDescription{}, err
 	}
-	if err := json.Unmarshal(data, &desc); err != nil {
-		return desc, fmt.Errorf("invalid session description from the other side: %w", err)
+	var d description
+	if err := json.Unmarshal(data, &d); err != nil {
+		return webrtc.SessionDescription{}, fmt.Errorf("invalid session description from the other side: %w", err)
 	}
-	return desc, nil
+	if d.SDP == "" {
+		return webrtc.SessionDescription{}, errors.New("expected a session description from the other side")
+	}
+	if d.Format != descFormat {
+		return webrtc.SessionDescription{}, ErrIncompatible
+	}
+	return webrtc.SessionDescription{Type: d.Type, SDP: d.SDP}, nil
+}
+
+// candidates is the message that carries trickled ICE candidates, sent
+// after the description. A description message has "type" and "sdp"
+// instead.
+type candidates struct {
+	Candidates []string `json:"candidates"`
+	Last       bool     `json:"last,omitempty"`
+}
+
+// SendCandidates seals candidates found after the description and sends
+// them to the peer; last marks the final message.
+func (c *Channel) SendCandidates(ctx context.Context, cands []string, last bool) error {
+	if cands == nil {
+		cands = []string{}
+	}
+	data, err := json.Marshal(candidates{Candidates: cands, Last: last})
+	if err != nil {
+		return err
+	}
+	return c.seal(ctx, data)
+}
+
+// ReceiveCandidates returns the peer's next candidates and whether they are
+// its last.
+func (c *Channel) ReceiveCandidates(ctx context.Context) ([]string, bool, error) {
+	data, err := c.open(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var m candidates
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil || m.Candidates == nil {
+		return nil, false, errors.New("expected ICE candidates from the other side")
+	}
+	return m.Candidates, m.Last, nil
+}
+
+// PairingSecret is a 32-byte secret that only the two sides of this channel
+// share. Saving it lets the devices meet again later without a code.
+func (c *Channel) PairingSecret() []byte { return bytes.Clone(c.secret) }
+
+// MaxDeviceName bounds the device name sent by ExchangeNames.
+const MaxDeviceName = 64
+
+// hello is the message that carries a device's proposed name when pairing.
+type hello struct {
+	Device string `json:"device"`
+}
+
+// ExchangeNames sends this device's proposed name and returns the other
+// side's. The name it returns is untrusted: printable ASCII of at most
+// MaxDeviceName bytes, but otherwise as the other side chose it.
+func (c *Channel) ExchangeNames(ctx context.Context, name string) (string, error) {
+	data, err := json.Marshal(hello{Device: name})
+	if err != nil {
+		return "", err
+	}
+	if err := c.seal(ctx, data); err != nil {
+		return "", err
+	}
+	data, err = c.open(ctx)
+	if err != nil {
+		return "", err
+	}
+	var h hello
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&h); err != nil || h.Device == "" || len(h.Device) > MaxDeviceName {
+		return "", errors.New("expected a device name from the other side")
+	}
+	for i := 0; i < len(h.Device); i++ {
+		if h.Device[i] < 0x20 || h.Device[i] > 0x7e {
+			return "", errors.New("expected a device name from the other side")
+		}
+	}
+	return h.Device, nil
+}
+
+// ready is the message a receiver sends once it has met a saved device: true
+// if it takes the transfer, false if it is busy with another one.
+type ready struct {
+	Ready bool `json:"ready"`
+}
+
+// SendReady tells a device that has just met this one whether this one will
+// take its transfer now.
+func (c *Channel) SendReady(ctx context.Context, ok bool) error {
+	data, err := json.Marshal(ready{Ready: ok})
+	if err != nil {
+		return err
+	}
+	return c.seal(ctx, data)
+}
+
+// AwaitReady waits for SendReady from the other side; ErrBusy means it
+// is taking another transfer.
+func (c *Channel) AwaitReady(ctx context.Context) error {
+	data, err := c.open(ctx)
+	if err != nil {
+		return err
+	}
+	var r ready
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return errors.New("expected the other device to say whether it is ready")
+	}
+	if !r.Ready {
+		return ErrBusy
+	}
+	return nil
+}
+
+// saved is the message that says whether a side saved the other when pairing.
+type saved struct {
+	Saved bool `json:"saved"`
+}
+
+// ExchangeSaved tells the other side whether this one saved it and returns
+// whether the other side saved this one, so a pairing is kept only if both
+// sides kept it.
+func (c *Channel) ExchangeSaved(ctx context.Context, ok bool) (bool, error) {
+	data, err := json.Marshal(saved{Saved: ok})
+	if err != nil {
+		return false, err
+	}
+	if err := c.seal(ctx, data); err != nil {
+		return false, err
+	}
+	data, err = c.open(ctx)
+	if err != nil {
+		return false, err
+	}
+	var s saved
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		return false, errors.New("expected the other side to say whether it saved this one")
+	}
+	return s.Saved, nil
 }
 
 // Close ends the session with the server.

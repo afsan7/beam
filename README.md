@@ -47,14 +47,34 @@ Run `beam version` to check.
 
 ## Sending files
 
-There are two ways for the two computers to find each other: with a **pairing
-code** if you have a pairing server, or by **copying and pasting** two short
-blocks of text if you don't.
+The two computers find each other with a short **pairing code**, by
+**copying and pasting** two blocks of text, or, once they are
+[paired](#saved-devices), with no code at all.
 
-### With a pairing code
+### With a pairing code on the same network
 
-You need a pairing server address (see [Running a pairing server](#running-a-pairing-server)).
-Give it with `--server`, the `BEAM_SERVER` environment variable, or the
+With no pairing server set, codes work between computers on the same network
+(the same Wi-Fi or office LAN):
+
+```sh
+beam send report.pdf photos/          # prints a code such as 42-harbor-lantern
+beam receive 42-harbor-lantern        # on the other computer
+```
+
+While it waits, `beam send` runs a small pairing server of its own and
+announces the code's number (never its words) on the local network. The
+receiver finds it, and the two then proceed exactly as with a pairing server.
+Other computers on the network can only join that code, not use the server
+for anything else. Networks that keep devices apart (some guest or hotel
+Wi-Fi) block this; use a pairing server or copy and paste there. A firewall
+may ask whether to allow Beam to accept incoming connections; allow it, or
+the receiver cannot reach the code.
+
+### With a pairing code anywhere
+
+For computers on different networks, you need a pairing server address (see
+[Running a pairing server](#running-a-pairing-server)). Give it with
+`--server`, the `BEAM_SERVER` environment variable, or the
 [config file](#config-file).
 
 On the sending computer:
@@ -72,17 +92,61 @@ beam receive --server beam.example.com 42-harbor-lantern
 A code works once. If someone enters a wrong code, the code stops working, so
 it can't be guessed. Start again with `beam send` for a new code.
 
+Pairing codes also connect sooner than copy and paste: each side sends its
+network addresses as it finds them, so the connection can start on the first
+one that works instead of waiting for every STUN server and relay to answer.
+Both sides need the same version of Beam.
+
 ### By copy and paste
 
-With no pairing server, the computers exchange two blocks of text:
+With `--manual`, the computers exchange two blocks of text instead, which
+works with no pairing server and across networks:
 
-1. Run `beam send file.zip`. It prints an **offer**, one long line.
+1. Run `beam send --manual file.zip`. It prints an **offer**, one long line.
 2. Run `beam receive` on the other computer and paste the offer.
 3. `beam receive` prints a **reply**. Paste it back into `beam send`.
 
 Send the text any way you like, for example by chat or email. Neither block
-contains your files or anything secret. To copy and paste even when a pairing
-server is set, add `--manual` on both sides.
+contains your files or anything secret.
+
+### Saved devices
+
+Computers you use together can pair once and then skip the code:
+
+```sh
+beam pair                    # on the desktop: prints a code
+beam pair 42-harbor-lantern  # on the laptop
+```
+
+Each saves the other under the name it offers (the computer's name, or
+`--name`); choose your own with `--as`. From then on:
+
+```sh
+beam receive --inbox                 # on the laptop: wait for transfers
+beam send --to laptop report.pdf     # on the desktop
+```
+
+`--inbox` keeps receiving from any paired computer, one transfer after another,
+until you press Ctrl-C; `beam receive --from desktop` takes just one transfer
+from one computer. Beam still asks before saving anything, unless you add
+`--yes`. Whichever side starts first waits for the other (up to 10 minutes for
+`send --to`).
+
+Paired computers find each other on the local network, or through the pairing
+server if one is set (both sides need the same choice). Each direction of a
+pair has its own meeting place, so `send --to` never reaches the sending
+computer's own inbox, and two waiting inboxes never tie each other up. If the
+other computer is busy with another transfer, `send --to` waits its turn. Pairing saves a 32-byte secret on each side in
+`devices.json`, beside the [config file](#config-file), readable only by you;
+each meeting runs the same password-authenticated key exchange as a code, with
+that secret as the password. On the local network, a waiting computer's
+announcements carry a fresh random value each time, so other people on the
+network cannot tell which devices are paired or follow one from network to
+network.
+
+`beam devices` lists paired computers; `beam devices rename OLD NEW` and
+`beam devices remove NAME` change them. Removing a device on one side stops
+this side from meeting it; remove it on both to undo a pairing.
 
 ### What gets sent
 
@@ -256,13 +320,15 @@ a missing password only when that can't be ambiguous.
 
 ## Scripting
 
-- **stdout carries only the code or offer.** Everything else (prompts,
+- **stdout carries only the code or offer** (and, for `beam devices`, the
+  list). Everything else (prompts,
   progress, messages) goes to stderr, so you can capture or pipe the code.
 - **`--json`** writes one JSON event per line to stdout:
 
   | Event | Meaning |
   | --- | --- |
   | `code`, `offer`, `reply` | the text the other side needs |
+  | `paired` | `beam pair` saved the other computer (`device`) |
   | `status`, `notice` | what is happening, and how it connected |
   | `start` | the transfer began (`files`, `total`) |
   | `progress` | bytes so far, at most four times a second |
@@ -287,6 +353,8 @@ a missing password only when that can't be ambiguous.
 ```
 beam send [flags] <file or folder>...
 beam receive [flags] [code]
+beam pair [flags] [code]
+beam devices [remove NAME | rename OLD NEW]
 beam server [flags]
 beam config [flags]
 beam version
@@ -297,8 +365,11 @@ Flags for `send` and `receive`:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--server` | | pairing server, for short codes |
-| `--manual` | off | copy and paste even if a pairing server is set |
+| `--server` | | pairing server, for codes across networks |
+| `--manual` | off | copy and paste instead of a code |
+| `--to NAME` (send) | | send to a paired computer |
+| `--from NAME` (receive) | | receive one transfer from a paired computer |
+| `--inbox` (receive) | off | keep receiving from any paired computer |
 | `--parallel` (send) | `4` | connections to use at once (1–8) |
 | `--out`, `-o` (receive) | `.` | folder to save into |
 | `--yes`, `-y` (receive) | off | accept without asking |
@@ -309,12 +380,18 @@ Flags for `send` and `receive`:
 | `--idle-timeout` | `60s` | give up if no data moves for this long |
 | `--stun`, `--no-stun`, `--turn`, `--turn-user`, `--relay-only`, `--config` | | see [Networks and relays](#networks-and-relays) |
 
+`beam pair` takes `--name` (what this computer calls itself, by default its
+host name) and `--as` (what to save the other one as), plus `--server`.
+
 `beam help` and `beam <command> -h` print the same information.
 
 ## How it works
 
-1. The two sides exchange WebRTC session descriptions, either through the
-   pairing server, sealed with the key from the code, or by copy and paste.
+1. The two sides exchange WebRTC session descriptions, either through a
+   pairing server (yours, or one the sender runs for the local network),
+   sealed with the key from the code or a paired computer's secret, or by copy
+   and paste. Through a server, network addresses follow one by one as they
+   are found ("trickle ICE"); a pasted block has to list them all up front.
 2. They connect peer to peer, trying local addresses, STUN-discovered public
    addresses, and any TURN relay.
 3. The sender offers a list of files and folders. Nothing is written until the
@@ -343,8 +420,17 @@ mismatch is reported plainly instead of failing midway.
   `fsync`. A power cut that also empties the drive's own cache could lose a
   file Beam already confirmed. Most file-transfer tools give this guarantee or
   less.
-- **Pairing codes need a server you run.** There is no public Beam pairing
-  server. Copy and paste works without one.
+- **Codes across networks need a server you run.** There is no public Beam
+  pairing server. On one network, codes work without one; copy and paste works
+  anywhere.
+- **Local-network discovery is IPv4 only**, and needs a network that lets
+  devices see each other.
+- **An inbox keeps one connection per paired computer** while it waits on a
+  pairing server. With many paired computers and frequent transfers, a public
+  server's per-address rate limit can slow it down; it retries on its own.
+- **A pairing interrupted at its very last step** can leave one computer
+  listing the other. Beam says so when it happens; remove the entry there with
+  `beam devices remove` and pair again.
 - **Pairing codes are deliberately short.** They have 16 bits of randomness,
   which is safe because a wrong guess ends the code: an attacker gets one try
   in 65,536.

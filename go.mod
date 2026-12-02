@@ -11,6 +11,7 @@ require (
 	github.com/pion/webrtc/v4 v4.2.29
 	go.uber.org/goleak v1.3.0
 	golang.org/x/term v0.40.0
+	golang.org/x/text v0.34.0
 )
 
 require (
@@ -39,6 +40,6 @@ require (
 	github.com/pion/sdp/v3 v3.0.20 // indirect
 	github.com/vbauerster/mpb/v8 v8.10.2
 	golang.org/x/crypto v0.48.0
-	golang.org/x/net v0.50.0 // indirect
+	golang.org/x/net v0.50.0
 	golang.org/x/sys v0.41.0
 )

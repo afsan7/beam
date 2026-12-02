@@ -16,9 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/afsan7/beam/internal/devices"
 	"github.com/afsan7/beam/internal/lineinput"
 	"github.com/afsan7/beam/internal/netconfig"
 	"github.com/afsan7/beam/internal/protocol"
+	"github.com/afsan7/beam/internal/signaling/lan"
 	"github.com/afsan7/beam/internal/signaling/manual"
 	"github.com/afsan7/beam/internal/signaling/rendezvous"
 	"github.com/afsan7/beam/internal/transfer"
@@ -67,6 +69,10 @@ type env struct {
 	// turnConfigured records whether a TURN relay was set, for the hint
 	// shown when a connection cannot be made.
 	turnConfigured bool
+	// lan configures local-network discovery (tests use loopback).
+	lan lan.Options
+	// devices overrides the directory of saved devices (tests).
+	devices string
 }
 
 // errUsageShown exits with the usage status after usage was already printed.
@@ -135,6 +141,10 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 		return e.server(ctx, args[1:])
 	case "config":
 		return e.config(args[1:])
+	case "pair":
+		return e.pair(ctx, args[1:])
+	case "devices":
+		return e.devicesCmd(args[1:])
 	}
 	return usagef("unknown command %q", args[0])
 }
@@ -214,7 +224,7 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.quiet, "quiet", false, "print only errors")
 	fs.BoolVar(&c.quiet, "q", false, "shorthand for --quiet")
 	c.net.register(fs)
-	fs.BoolVar(&c.manual, "manual", false, "copy and paste codes even if a pairing server is set")
+	fs.BoolVar(&c.manual, "manual", false, "copy and paste connection details instead of using a short code")
 	fs.DurationVar(&c.connectTimeout, "connect-timeout", transfer.DefaultConnectTimeout, "how long to wait for the connection after the codes are exchanged")
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", transfer.DefaultIdleTimeout, "fail if no data moves for this long")
 }
@@ -267,7 +277,8 @@ func (e *env) options(c *common, l netconfig.Loaded, rep transfer.Reporter, sig 
 	}
 }
 
-// pairing reports whether to use the pairing server, checking its address.
+// pairing reports whether to use the pairing server (rather than the local
+// network or copy and paste), checking its address.
 func pairing(c *common, l netconfig.Loaded) (bool, error) {
 	if l.Server == "" || c.manual {
 		return false, nil
@@ -278,14 +289,65 @@ func pairing(c *common, l netconfig.Loaded) (bool, error) {
 	return true, nil
 }
 
+// Pairing codes trickle ICE candidates; copy and paste cannot.
+var (
+	_ transfer.Trickler = (*rendezvous.Host)(nil)
+	_ transfer.Trickler = (*rendezvous.Channel)(nil)
+)
+
+// openCode opens a pairing code, allowing timeout to reach the server.
+func openCode(ctx context.Context, server string, timeout time.Duration) (*rendezvous.Host, error) {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	host, err := rendezvous.Open(dctx, server)
+	return host, pairingError(ctx, dctx, err, timeout)
+}
+
+// joinCode joins a pairing code, allowing timeout (at least minJoin) for the
+// whole pairing, which includes the sender preparing its first message.
+func joinCode(ctx context.Context, server, code string, timeout time.Duration) (*rendezvous.Channel, error) {
+	timeout = max(timeout, minJoin)
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ch, err := rendezvous.Join(dctx, server, code)
+	if timedOut(ctx, dctx, err) {
+		return nil, fmt.Errorf("pairing with the sender did not complete within %s", timeout)
+	}
+	return ch, err
+}
+
+// minJoin covers the sender's address gathering, which can take up to 10s.
+const minJoin = 20 * time.Second
+
+// pairingError names a timeout reaching the pairing server, leaving
+// interrupts and other errors as they are.
+func pairingError(ctx, dctx context.Context, err error, timeout time.Duration) error {
+	if timedOut(ctx, dctx, err) {
+		return fmt.Errorf("the pairing server did not answer within %s", timeout)
+	}
+	return err
+}
+
+func timedOut(ctx, dctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && errors.Is(dctx.Err(), context.DeadlineExceeded)
+}
+
+// checkTimeouts rejects timeouts that are not positive.
+func (c *common) checkTimeouts() error {
+	if c.connectTimeout <= 0 || c.idleTimeout <= 0 {
+		return usagef("--connect-timeout and --idle-timeout must be positive")
+	}
+	return nil
+}
+
 // showCode prints the pairing code: alone on stdout (or as a JSON event),
 // with instructions on stderr.
-func (e *env) showCode(c *common, rep ui.Reporter, code string) error {
+func (e *env) showCode(c *common, rep ui.Reporter, code, server string) error {
 	if c.json {
 		return rep.Signal("code", code)
 	}
 	if !c.quiet {
-		fmt.Fprintf(e.stderr, "On the other computer, run:\n\n    beam receive %s\n\n(with the same pairing server; the code works once)\n", code)
+		fmt.Fprintf(e.stderr, "On the other computer, run:\n\n    beam receive %s\n\n(%s; the code works once)\n", code, codeHint(server))
 	}
 	_, err := fmt.Fprintln(e.stdout, code)
 	return err
@@ -429,8 +491,9 @@ func (e *env) send(ctx context.Context, args []string) error {
 	var c common
 	c.register(fs)
 	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("parallel connections to use (1-%d)", protocol.MaxLanes))
+	to := fs.String("to", "", "send to a saved device (see 'beam pair'), with no code")
 	fs.Usage = func() {
-		printCommandUsage(fs, "send [flags] <file or folder>...", "Send files and folders. Prints an offer for the receiver, then waits for its reply.\nSymbolic links and special files inside folders are skipped.")
+		printCommandUsage(fs, "send [flags] <file or folder>...", "Send files and folders. Prints a short code for the receiver: through the pairing server\nif one is set, otherwise on the local network. With --to, sends to a saved device;\nwith --manual, prints an offer to paste instead. Symbolic links and special files\ninside folders are skipped.")
 	}
 	paths, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -439,8 +502,20 @@ func (e *env) send(ctx context.Context, args []string) error {
 	if len(paths) == 0 {
 		return usagef("send: no files or folders given")
 	}
+	if err := c.checkTimeouts(); err != nil {
+		return err
+	}
 	if *lanes < 1 || *lanes > protocol.MaxLanes {
 		return usagef("send: --parallel must be between 1 and %d", protocol.MaxLanes)
+	}
+	if *to != "" && c.manual {
+		return usagef("send: --to and --manual do not go together")
+	}
+	var dev devices.Device
+	if *to != "" {
+		if dev, err = e.device(*to); err != nil {
+			return err
+		}
 	}
 	plan, err := transfer.PlanPaths(paths)
 	if err != nil {
@@ -465,20 +540,35 @@ func (e *env) send(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	server := ""
+	if usePairing {
+		server = l.Server
+	}
 	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, true)
 	var sig transfer.Signaler
-	if usePairing {
-		host, err := rendezvous.Open(ctx, l.Server)
+	switch {
+	case *to != "":
+		ch, err := e.meetTo(ctx, &c, server, dev)
 		if err != nil {
+			rep.Finish(transfer.Result{}, err)
+			return err
+		}
+		defer ch.Close()
+		sig = ch
+	case c.manual:
+		sig = e.signaler(&c, lineinput.New(e.stdin), rep, "receiver")
+	default:
+		host, err := e.openCode(ctx, &c, server)
+		if err != nil {
+			rep.Finish(transfer.Result{}, err)
 			return err
 		}
 		defer host.Close()
-		if err := e.showCode(&c, rep, host.Code()); err != nil {
+		if err := e.showCode(&c, rep, host.Code(), server); err != nil {
+			rep.Finish(transfer.Result{}, err)
 			return err
 		}
-		sig = host
-	} else {
-		sig = e.signaler(&c, lineinput.New(e.stdin), rep, "receiver")
+		sig = host.Host
 	}
 	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: e.options(&c, l, rep, sig), Lanes: *lanes})
 	res, err := sender.Run(ctx)
@@ -496,8 +586,10 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	yes := fs.Bool("yes", false, "accept the transfer without asking")
 	fs.BoolVar(yes, "y", false, "shorthand for --yes")
 	noResume := fs.Bool("no-resume", false, "start over instead of continuing an interrupted transfer, and keep nothing if this one fails")
+	from := fs.String("from", "", "receive one transfer from a saved device (see 'beam pair'), with no code")
+	inbox := fs.Bool("inbox", false, "keep receiving transfers from any saved device until interrupted")
 	fs.Usage = func() {
-		printCommandUsage(fs, "receive [flags] [code]", "Receive files. With a code from the sender, pairs through the pairing server; without one,\nreads the sender's pasted offer and prints a reply to paste back. Asks before saving anything.")
+		printCommandUsage(fs, "receive [flags] [code]", "Receive files. With a code from the sender, finds it through the pairing server if one\nis set, otherwise on the local network. With --from or --inbox, waits for saved devices.\nWithout any of these, reads the sender's pasted offer and prints a reply to paste back.\nAsks before saving anything.")
 	}
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -515,6 +607,9 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	if *out == "" {
 		return usagef("receive: --out cannot be empty")
 	}
+	if err := c.checkTimeouts(); err != nil {
+		return err
+	}
 	if info, err := os.Stat(*out); err == nil && !info.IsDir() {
 		return usagef("receive: %s is not a directory", *out)
 	}
@@ -523,29 +618,55 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if code != "" && l.Server == "" {
-		return usagef("receive: a code needs the pairing server the sender used: give --server or set %s (or run beam receive without a code to copy and paste)", netconfig.EnvServer)
+	saved := *from != "" || *inbox
+	switch {
+	case *from != "" && *inbox:
+		return usagef("receive: --from and --inbox do not go together")
+	case saved && code != "":
+		return usagef("receive: a code is not needed with --from or --inbox")
+	case saved && c.manual:
+		return usagef("receive: --manual does not go with --from or --inbox")
+	case code != "" && c.manual:
+		return usagef("receive: --manual does not take a code")
 	}
-	if code != "" {
-		c.manual = false
-		if _, err := pairing(&c, l); err != nil {
+	var devs []devices.Device
+	if *from != "" {
+		d, err := e.device(*from)
+		if err != nil {
 			return err
+		}
+		devs = []devices.Device{d}
+	} else if *inbox {
+		s, err := e.loadDevices()
+		if err != nil {
+			return err
+		}
+		if devs = s.List(); len(devs) == 0 {
+			return usagef("receive: no saved devices; pair one with 'beam pair'")
+		}
+	}
+	server := ""
+	if code != "" || saved {
+		// Paste mode never uses the server, so only check it when needed.
+		if usePairing, err := pairing(&c, l); err != nil {
+			return err
+		} else if usePairing {
+			server = l.Server
 		}
 	}
 
-	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
 	in := lineinput.New(e.stdin)
-	confirm := func(ctx context.Context, m protocol.Manifest) (bool, error) {
-		if *yes {
-			return true, nil
-		}
-		return askConsent(ctx, e.stderr, in, m)
+	r := receiveRun{e: e, c: &c, l: l, in: in, out: *out, yes: *yes, noResume: *noResume}
+	if saved {
+		return r.fromDevices(ctx, server, devs, *inbox)
 	}
+	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
 	var sig transfer.Signaler
 	if code != "" {
 		rep.Status("Pairing with the sender")
-		ch, err := rendezvous.Join(ctx, l.Server, code)
+		ch, err := e.joinCode(ctx, &c, server, code)
 		if err != nil {
+			rep.Finish(transfer.Result{}, err)
 			return err
 		}
 		defer ch.Close()
@@ -553,17 +674,107 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	} else {
 		sig = e.signaler(&c, in, rep, "sender")
 	}
-	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: e.options(&c, l, rep, sig), Dir: *out, Confirm: confirm, NoResume: *noResume})
+	return r.run(ctx, rep, sig, code != "", "")
+}
+
+// receiveRun is one beam receive: what to run each transfer with.
+type receiveRun struct {
+	e        *env
+	c        *common
+	l        netconfig.Loaded
+	in       *lineinput.Reader
+	out      string
+	yes      bool
+	noResume bool
+}
+
+// run receives one transfer over sig. direct means the reply reaches the
+// sender at once (no paste); from names the saved device it comes from.
+func (r *receiveRun) run(ctx context.Context, rep ui.Reporter, sig transfer.Signaler, direct bool, from string) error {
+	confirm := func(ctx context.Context, m protocol.Manifest) (bool, error) {
+		if r.yes {
+			return true, nil
+		}
+		return askConsent(ctx, r.e.stderr, r.in, m, from)
+	}
+	opts := r.e.options(r.c, r.l, rep, sig)
+	if direct {
+		// The reply reaches the sender at once, so there is no paste to
+		// wait for: an unreachable peer gets the usual connect timeout.
+		opts.ReplyTimeout = r.c.connectTimeout
+	}
+	receiver := transfer.NewReceiver(transfer.ReceiverOptions{Options: opts, Dir: r.out, Confirm: confirm, NoResume: r.noResume})
 	res, err := receiver.Run(ctx)
+	if direct && errors.Is(err, transfer.ErrReplyTimeout) {
+		err = fmt.Errorf("%w after %s", transfer.ErrConnectTimeout, r.c.connectTimeout)
+	}
 	rep.Finish(res, err)
 	return err
+}
+
+// fromDevices waits for saved devices and receives from them: one transfer,
+// or (inbox) one after another until interrupted.
+func (r *receiveRun) fromDevices(ctx context.Context, server string, devs []devices.Device, inbox bool) error {
+	e, c := r.e, r.c
+	// After a failure to wait (say, no network yet), an inbox retries quietly,
+	// less and less often, until it works again.
+	retry, failing := 5*time.Second, false
+	for first := true; ; first = false {
+		if inbox && !first {
+			// Pick up devices paired or removed while the inbox runs; on a
+			// read error, keep the list we have.
+			if s, err := e.loadDevices(); err == nil {
+				if devs = s.List(); len(devs) == 0 {
+					return usagef("receive: no saved devices left")
+				}
+			}
+		}
+		if !c.quiet && !c.json && !failing {
+			if inbox {
+				fmt.Fprintf(e.stderr, "Waiting for transfers from %s (Ctrl-C to stop).\n", deviceNames(devs))
+			} else {
+				fmt.Fprintf(e.stderr, "Waiting for %s. On it, run: beam send --to <this computer> <files>\n", devs[0].Name)
+			}
+		}
+		m, err := e.meetFrom(ctx, server, devs, inbox)
+		switch {
+		case err == nil:
+			retry, failing = 5*time.Second, false
+			rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
+			err = r.run(ctx, rep, m.ch, true, m.device.Name)
+			m.Close()
+		case !inbox || ctx.Err() != nil:
+			return err
+		default:
+			if !failing {
+				fmt.Fprintf(e.stderr, "beam: %s\nRetrying until it works (Ctrl-C to stop).\n", protocol.SanitizeText(err.Error()))
+			}
+			failing = true
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retry):
+			}
+			retry = min(2*retry, time.Minute)
+		}
+		if !inbox {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err() // an inbox ends only when interrupted
+		}
+	}
 }
 
 // maxListed bounds how many manifest entries the consent prompt lists.
 const maxListed = 10
 
-func askConsent(ctx context.Context, w io.Writer, in *lineinput.Reader, m protocol.Manifest) (bool, error) {
-	fmt.Fprintf(w, "\nIncoming: %s\n", ui.Summary(m))
+func askConsent(ctx context.Context, w io.Writer, in *lineinput.Reader, m protocol.Manifest, from string) (bool, error) {
+	if from != "" {
+		fmt.Fprintf(w, "\nIncoming from %s: %s\n", protocol.SanitizeText(from), ui.Summary(m))
+	} else {
+		fmt.Fprintf(w, "\nIncoming: %s\n", ui.Summary(m))
+	}
 	items := ui.Items(m)
 	for i, it := range items {
 		if i == maxListed {
@@ -629,17 +840,21 @@ func printUsage(w io.Writer) {
 Usage:
   beam send [flags] <path>...    send files and folders
   beam receive [flags] [code]    receive files into the current directory
+  beam pair [code]               pair with another computer once
+  beam devices                   list, remove, or rename paired computers
   beam server [flags]            run a pairing server for short codes
   beam config                    show the network settings in use
   beam version                   print the version
   beam help                      show this help
 
-With a pairing server (--server, BEAM_SERVER, or the config file), the sender
-prints a short code such as 7-harbor-lantern and the receiver runs
-'beam receive 7-harbor-lantern'. Without one, the sender prints an offer
-to paste into the receiver, and the receiver prints a reply to paste back. Files move peer-to-peer, encrypted, and
-are checked with SHA-256 before they are saved. Existing files are never
-overwritten.
+The sender prints a short code such as 7-harbor-lantern and the receiver runs
+'beam receive 7-harbor-lantern'. Codes work on the same network as they are,
+and anywhere with a pairing server (--server, BEAM_SERVER, or the config file).
+With --manual, the sender prints an offer to paste into the receiver, which
+prints a reply to paste back. Paired computers need no code at all:
+'beam send --to laptop <path>' and 'beam receive --inbox' on the laptop.
+Files move peer-to-peer, encrypted, and are checked with SHA-256 before they
+are saved. Existing files are never overwritten.
 
 Networks: Beam asks a public STUN server for each side's address. If the
 machines cannot reach each other directly, give either side a TURN relay:

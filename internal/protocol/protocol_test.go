@@ -207,6 +207,30 @@ func TestDecodePeerMessages(t *testing.T) {
 	if m, err := Decode([]byte(`{"t":"peer_answer","conn":3,"sdp":"v=0"}`)); err != nil || m.Conn != 3 {
 		t.Fatalf("valid peer_answer: %+v %v", m, err)
 	}
+
+	cand := `"candidate:1 1 udp 2130706431 127.0.0.1 9 typ host"`
+	tooMany := "[" + strings.TrimSuffix(strings.Repeat(cand+",", MaxCandidatesPerMessage+1), ",") + "]"
+	for _, s := range []string{
+		`{"t":"peer_candidates","conn":0,"candidates":[` + cand + `]}`,
+		`{"t":"peer_candidates","conn":8,"candidates":[` + cand + `]}`,
+		`{"t":"peer_candidates","conn":1}`,
+		`{"t":"peer_candidates","conn":1,"candidates":[""]}`,
+		`{"t":"peer_candidates","conn":1,"candidates":["ab"]}`,
+		`{"t":"peer_candidates","conn":1,"candidates":["` + strings.Repeat("x", MaxCandidateLen+1) + `"]}`,
+		`{"t":"peer_candidates","conn":1,"candidates":` + tooMany + `}`,
+	} {
+		if _, err := Decode([]byte(s)); !errors.Is(err, ErrProtocol) {
+			t.Errorf("Decode(%.80s) = %v, want protocol error", s, err)
+		}
+	}
+	for _, s := range []string{
+		`{"t":"peer_candidates","conn":1,"candidates":[` + cand + `]}`,
+		`{"t":"peer_candidates","conn":7,"last":true}`,
+	} {
+		if _, err := Decode([]byte(s)); err != nil {
+			t.Errorf("Decode(%s) = %v", s, err)
+		}
+	}
 }
 
 func TestResumeValidation(t *testing.T) {

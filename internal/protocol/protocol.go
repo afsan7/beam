@@ -30,12 +30,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 // Version is the wire protocol version. Peers must match exactly.
-const Version = 4
+const Version = 5
 
 // Channel labels.
 const (
@@ -68,6 +69,14 @@ const (
 	MaxTotalSize = 1 << 50
 	// MaxReasonLen bounds the free-text reason in reject and error messages.
 	MaxReasonLen = 1024
+	// MaxCandidates bounds the ICE candidates one side sends for one
+	// connection, MaxCandidatesPerMessage those in one message, and
+	// MaxCandidateMessages the messages that carry them. MaxCandidateLen
+	// bounds one candidate line.
+	MaxCandidates           = 128
+	MaxCandidatesPerMessage = 32
+	MaxCandidateMessages    = 10
+	MaxCandidateLen         = 512
 )
 
 // Type identifies a control message.
@@ -87,6 +96,10 @@ const (
 	// TypePeerOffer and TypePeerAnswer negotiate extra connections in-band.
 	TypePeerOffer  Type = "peer_offer"
 	TypePeerAnswer Type = "peer_answer"
+	// TypePeerCandidates carries ICE candidates for an extra connection as
+	// they are found, after its offer or answer ("trickle ICE"); Last marks
+	// the final message for that connection and direction.
+	TypePeerCandidates Type = "peer_candidates"
 	// TypeResume and TypeSkip negotiate resuming an interrupted transfer.
 	TypeResume Type = "resume"
 	TypeSkip   Type = "skip"
@@ -114,9 +127,10 @@ type Message struct {
 	Offset int64  `json:"offset,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
 
-	// peer_offer, peer_answer
-	Conn int    `json:"conn,omitempty"`
-	SDP  string `json:"sdp,omitempty"`
+	// peer_offer, peer_answer, peer_candidates (with Last)
+	Conn       int      `json:"conn,omitempty"`
+	SDP        string   `json:"sdp,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
 
 	// resume, skip (paged with Last)
 	Offers []ResumeOffer `json:"offers,omitempty"`
@@ -217,6 +231,16 @@ func Decode(data []byte) (Message, error) {
 		if m.SDP == "" {
 			return m, protocolErrorf("%s without a session description", m.T)
 		}
+	case TypePeerCandidates:
+		if m.Conn < 1 || m.Conn >= MaxLanes {
+			return m, protocolErrorf("%s for connection %d out of range", m.T, m.Conn)
+		}
+		if err := ValidCandidates(m.Candidates); err != nil {
+			return m, err
+		}
+		if len(m.Candidates) == 0 && !m.Last {
+			return m, protocolErrorf("%s without candidates", m.T)
+		}
 	case TypeReject, TypeError:
 		if len(m.Reason) > MaxReasonLen {
 			m.Reason = m.Reason[:MaxReasonLen]
@@ -226,6 +250,26 @@ func Decode(data []byte) (Message, error) {
 		return m, protocolErrorf("unknown message type %q", m.T)
 	}
 	return m, nil
+}
+
+// ValidCandidates checks one message's worth of ICE candidate lines: at most
+// MaxCandidatesPerMessage, each non-empty, at most MaxCandidateLen bytes, and
+// plain printable text. What a line means is left to the ICE agent.
+func ValidCandidates(cands []string) error {
+	if len(cands) > MaxCandidatesPerMessage {
+		return protocolErrorf("%d candidates in one message, over the limit of %d", len(cands), MaxCandidatesPerMessage)
+	}
+	for _, c := range cands {
+		if c == "" || len(c) > MaxCandidateLen {
+			return protocolErrorf("invalid candidate length %d", len(c))
+		}
+		for i := 0; i < len(c); i++ {
+			if c[i] < 0x20 || c[i] >= 0x7f {
+				return protocolErrorf("candidate contains a non-printable byte")
+			}
+		}
+	}
+	return nil
 }
 
 func isHexSHA256(s string) bool {
@@ -389,7 +433,6 @@ func ValidateManifest(m Manifest) error {
 		return protocolErrorf("manifest total %d out of range", m.Total)
 	}
 	seen := make(map[string]bool, len(m.Entries))
-	files := make(map[string]bool, len(m.Entries))
 	var sum int64
 	for i, e := range m.Entries {
 		if e.ID != i {
@@ -415,20 +458,42 @@ func ValidateManifest(m Manifest) error {
 			if sum > MaxTotalSize {
 				return protocolErrorf("manifest total exceeds %d bytes", int64(MaxTotalSize))
 			}
-			files[key] = true
 		}
 	}
 	if sum != m.Total {
 		return protocolErrorf("manifest total %d does not match the sum of file sizes %d", m.Total, sum)
 	}
+	keys := make([]string, 0, len(m.Entries))
+	var fileKeys []string
+	original := make(map[string]string, len(m.Entries))
 	for _, e := range m.Entries {
-		for dir := parentDir(e.Path); dir != ""; dir = parentDir(dir) {
-			if files[foldPath(dir)] {
-				return protocolErrorf("%q is listed as a file and as a parent of %q", dir, e.Path)
-			}
+		k := foldPath(e.Path)
+		keys = append(keys, k)
+		original[k] = e.Path
+		if !e.Dir {
+			fileKeys = append(fileKeys, k)
 		}
 	}
+	if file, other, ok := PrefixConflict(fileKeys, keys); ok {
+		return protocolErrorf("%q is listed as a file and as a parent of %q", SanitizeText(original[file]), SanitizeText(original[other]))
+	}
 	return nil
+}
+
+// PrefixConflict reports a key in files that is also a folder on the path of
+// a key in all (all includes files): some key in all starts with it plus
+// "/". It sorts all, and costs O(n log n) comparisons rather than one lookup
+// per ancestor of every path.
+func PrefixConflict(files, all []string) (file, other string, ok bool) {
+	sorted := append([]string(nil), all...)
+	sort.Strings(sorted)
+	for _, f := range files {
+		prefix := f + "/"
+		if i := sort.SearchStrings(sorted, prefix); i < len(sorted) && strings.HasPrefix(sorted[i], prefix) {
+			return f, sorted[i], true
+		}
+	}
+	return "", "", false
 }
 
 // foldPath maps paths that collide on case-insensitive filesystems together.

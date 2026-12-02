@@ -83,6 +83,9 @@ const (
 	flushTimeout          = 2 * time.Second
 	doneGrace             = 10 * time.Second
 	keepaliveInterval     = 2 * time.Second
+	// handlerWait bounds how long a finished receiver waits for a lane that
+	// is still saving a file.
+	handlerWait = 10 * time.Second
 	// reconnectGrace is how long an established connection may stay
 	// disconnected before the session fails. Peer factories disable pion's own
 	// ICE failure timeout so that a slow manual paste does not fail the
@@ -96,6 +99,9 @@ type Result struct {
 	Files int
 	// Bytes is the total size of those files.
 	Bytes int64
+	// Resumed is how much of Bytes was already on the receiver from an
+	// earlier attempt, and so did not move this time.
+	Resumed int64
 	// Duration covers the time from acceptance to completion.
 	Duration time.Duration
 	// Saved lists the receiver's output paths, relative to its directory.
@@ -634,6 +640,8 @@ func publicReason(err error) string {
 		return "checksum mismatch"
 	case errors.Is(err, errWrite):
 		return "could not save a file"
+	case errors.Is(err, ErrNameCollision):
+		return "file names would collide on the receiving computer"
 	}
 	return "internal error"
 }

@@ -84,7 +84,15 @@ type pairConfig struct {
 	senderRep   Reporter
 	receiverRep Reporter
 	idle        time.Duration
+	// newPeer replaces netconfig.Loopback for both ends.
+	newPeer PeerFactory
+	// noTrickle hides the signalers' trickle support, so both ends send
+	// fully gathered descriptions as with copy and paste.
+	noTrickle bool
 }
+
+// plainSignaler offers only Send and Receive: no trickle.
+type plainSignaler struct{ Signaler }
 
 type pairResult struct {
 	send, recv       Result
@@ -105,12 +113,20 @@ func runPair(t testing.TB, plan Plan, out string, cfg pairConfig) pairResult {
 		cfg.receiverCtx = context.Background()
 	}
 	a, b := memory.Pair()
+	var sa, sb Signaler = a, b
+	if cfg.noTrickle {
+		sa, sb = plainSignaler{a}, plainSignaler{b}
+	}
+	newPeer := cfg.newPeer
+	if newPeer == nil {
+		newPeer = netconfig.Loopback()
+	}
 	sender := NewSender(plan, SenderOptions{
-		Options: Options{NewPeer: netconfig.Loopback(), Signaler: a, Reporter: cfg.senderRep, IdleTimeout: cfg.idle},
+		Options: Options{NewPeer: newPeer, Signaler: sa, Reporter: cfg.senderRep, IdleTimeout: cfg.idle},
 		Lanes:   cfg.lanes,
 	})
 	receiver := NewReceiver(ReceiverOptions{
-		Options:  Options{NewPeer: netconfig.Loopback(), Signaler: b, Reporter: cfg.receiverRep, IdleTimeout: cfg.idle},
+		Options:  Options{NewPeer: newPeer, Signaler: sb, Reporter: cfg.receiverRep, IdleTimeout: cfg.idle},
 		Dir:      out,
 		Confirm:  cfg.confirm,
 		NoResume: cfg.noResume,
@@ -480,6 +496,24 @@ func startFakeSender(t *testing.T, out string, confirm func(context.Context, pro
 	if err := pc.SetRemoteDescription(answer); err != nil {
 		t.Fatal(err)
 	}
+	trickleCtx, stopTrickle := context.WithCancel(ctx)
+	trickled := make(chan struct{})
+	go func() {
+		defer close(trickled)
+		for {
+			cands, last, err := a.ReceiveCandidates(trickleCtx)
+			if err != nil {
+				return
+			}
+			for _, c := range cands {
+				_ = pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: c})
+			}
+			if last {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { stopTrickle(); <-trickled })
 	select {
 	case <-f.opened:
 	case err := <-result:
@@ -622,6 +656,23 @@ func TestReceiverRejectsBadData(t *testing.T) {
 		},
 		"binary control": func(f *fakeSender) {
 			_ = f.control.Send([]byte{1, 2, 3})
+		},
+		"candidates before offer": func(f *fakeSender) {
+			f.send(f.control, protocol.Message{T: protocol.TypePeerCandidates, Conn: 1, Candidates: []string{testCandidate}})
+		},
+		"candidates after last": func(f *fakeSender) {
+			f.send(f.control, protocol.Message{T: protocol.TypePeerOffer, Conn: 1, SDP: extraOffer(f.t)})
+			f.send(f.control, protocol.Message{T: protocol.TypePeerCandidates, Conn: 1, Last: true})
+			f.send(f.control, protocol.Message{T: protocol.TypePeerCandidates, Conn: 1, Candidates: []string{testCandidate}})
+		},
+		"too many candidate messages": func(f *fakeSender) {
+			f.send(f.control, protocol.Message{T: protocol.TypePeerOffer, Conn: 1, SDP: extraOffer(f.t)})
+			for range protocol.MaxCandidateMessages + 1 {
+				f.send(f.control, protocol.Message{T: protocol.TypePeerCandidates, Conn: 1, Candidates: []string{testCandidate}})
+			}
+		},
+		"non-printable candidate": func(f *fakeSender) {
+			_ = f.control.SendText(`{"t":"peer_candidates","conn":1,"candidates":["candidate:1 1 udp 1 127.0.0.1 9 typ host\u001b"]}`)
 		},
 	}
 	for name, misbehave := range cases {
