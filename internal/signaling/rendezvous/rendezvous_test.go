@@ -2,12 +2,14 @@ package rendezvous
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -129,6 +131,50 @@ func TestPairingExchangesDescriptions(t *testing.T) {
 	}
 	if got, err := host.Receive(ctx); err != nil || got != answer {
 		t.Fatalf("host got %+v, %v", got, err)
+	}
+
+	// Candidates trickle after the descriptions, in both directions.
+	cands := []string{"candidate:1 1 udp 2130706431 127.0.0.1 9 typ host"}
+	if err := host.SendCandidates(ctx, cands, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.SendCandidates(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, last, err := guest.ReceiveCandidates(ctx); err != nil || last || !slices.Equal(got, cands) {
+		t.Fatalf("guest got %q, %v, %v", got, last, err)
+	}
+	if got, last, err := guest.ReceiveCandidates(ctx); err != nil || !last || len(got) != 0 {
+		t.Fatalf("guest got %q, %v, %v; want an empty last message", got, last, err)
+	}
+	if err := guest.SendCandidates(ctx, cands, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, last, err := host.ReceiveCandidates(ctx); err != nil || !last || !slices.Equal(got, cands) {
+		t.Fatalf("host got %q, %v, %v", got, last, err)
+	}
+
+	// Each kind of message is refused where the other is expected.
+	if err := host.SendCandidates(ctx, cands, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guest.Receive(ctx); err == nil {
+		t.Error("Receive accepted candidates as a description")
+	}
+	if err := guest.Send(ctx, answer); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := host.ReceiveCandidates(ctx); err == nil {
+		t.Error("ReceiveCandidates accepted a description")
+	}
+
+	// A description from an older client (no format) is refused at once.
+	old, _ := json.Marshal(answer)
+	if err := guest.seal(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Receive(ctx); !errors.Is(err, ErrIncompatible) {
+		t.Errorf("old-style description: %v, want ErrIncompatible", err)
 	}
 }
 

@@ -42,6 +42,15 @@ const (
 	opPaired = "paired" // server: both sides are connected
 	opMsg    = "msg"    // either: a message to relay to the peer
 	opError  = "error"  // server: why the connection is ending
+	// opMeet asks to meet the other device of a saved pair at a mailbox:
+	// the first to arrive waits (and is told opOpened), the second joins.
+	opMeet = "meet"
+)
+
+// Roles at a mailbox: the server pairs a sender only with a receiver.
+const (
+	roleSend    = "send"
+	roleReceive = "receive"
 )
 
 // frame is the JSON object sent over the WebSocket in both directions.
@@ -49,6 +58,8 @@ type frame struct {
 	Op        string `json:"op"`
 	Version   int    `json:"v,omitempty"`
 	Nameplate int    `json:"nameplate,omitempty"`
+	Mailbox   string `json:"mailbox,omitempty"`
+	Role      string `json:"role,omitempty"` // with opMeet: roleSend or roleReceive
 	Body      []byte `json:"body,omitempty"`
 	Code      string `json:"code,omitempty"` // with opError, one of the err* codes
 	Reason    string `json:"reason,omitempty"`
@@ -62,6 +73,20 @@ const (
 	errVersion     = "version"
 	errRequest     = "request"
 )
+
+// validMailbox reports whether id is a mailbox id: 32 lowercase hex
+// digits, as derived from a saved pair's secret.
+func validMailbox(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // ErrBadCode means a code is not in the form "number-word-word".
 var ErrBadCode = errors.New("not a Beam code (it should look like 7-harbor-lantern)")

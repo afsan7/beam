@@ -385,3 +385,25 @@ func TestBusySessionIsLeftAlone(t *testing.T) {
 		t.Fatalf("the second receiver's folder was kept: %v", extra)
 	}
 }
+
+// TestResumeAfterOnlyEmptyFilesSaved fails a folder transfer after it saved
+// only empty files, and checks that the retry continues in the same folder.
+func TestResumeAfterOnlyEmptyFilesSaved(t *testing.T) {
+	src := t.TempDir()
+	writeTree(t, src, map[string][]byte{
+		"proj/a-init.py":  nil,
+		"proj/b-init.py":  nil,
+		"proj/z-data.bin": randomBytes(protocol.SegmentSize+100, 3),
+	})
+	plan, err := PlanPaths([]string{filepath.Join(src, "proj")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	interrupt(t, plan, out, 4<<20) // before the first segment of the data file completes
+	resumeOnce(t, plan, out, false)
+	if _, err := os.Stat(filepath.Join(out, "proj-1")); err == nil {
+		t.Fatal("the retry saved into a second folder")
+	}
+	assertResumed(t, src, out)
+}

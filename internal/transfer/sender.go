@@ -77,6 +77,14 @@ type senderRun struct {
 	workers  sync.WaitGroup
 
 	answers map[int]chan string // extra connection -> its answer
+	// candidates carries each extra connection's trickled candidates from
+	// drive to openConnection; answered, candidatesDone and candidateMsgs,
+	// used only by drive, enforce that they follow the answer, end with
+	// Last, and stay within protocol.MaxCandidateMessages.
+	candidates     map[int]chan protocol.Message
+	answered       map[int]bool
+	candidatesDone map[int]bool
+	candidateMsgs  map[int]int
 
 	ackMu       sync.Mutex
 	sentSegs    map[int]int // file id -> segments fully sent
@@ -85,7 +93,8 @@ type senderRun struct {
 
 	// skip lists, per file, segments the receiver already has (resuming).
 	// Written before the workers start, read-only afterwards.
-	skip map[int]map[int64]bool
+	skip         map[int]map[int64]bool
+	resumedBytes int64
 }
 
 // Run performs the transfer. It returns nil only after the receiver has
@@ -96,19 +105,25 @@ func (snd *Sender) Run(ctx context.Context) (Result, error) {
 		return Result{}, err
 	}
 	r := &senderRun{
-		session:  s,
-		sender:   snd,
-		plan:     snd.plan,
-		lanes:    snd.laneCount(),
-		jobs:     make(chan job),
-		answers:  map[int]chan string{},
-		sentSegs: map[int]int{},
-		acked:    map[int]bool{},
+		session: s,
+		sender:  snd,
+		plan:    snd.plan,
+		lanes:   snd.laneCount(),
+		jobs:    make(chan job),
+		answers: map[int]chan string{},
+
+		candidates:     map[int]chan protocol.Message{},
+		answered:       map[int]bool{},
+		candidatesDone: map[int]bool{},
+		candidateMsgs:  map[int]int{},
+		sentSegs:       map[int]int{},
+		acked:          map[int]bool{},
 
 		fileStarted: map[int]bool{},
 	}
 	for c := 1; c < r.lanes; c++ {
 		r.answers[c] = make(chan string, 1)
+		r.candidates[c] = make(chan protocol.Message, protocol.MaxCandidateMessages)
 	}
 
 	if err := r.setup(); err != nil {
@@ -127,6 +142,7 @@ func (snd *Sender) Run(ctx context.Context) (Result, error) {
 	return Result{
 		Files:    snd.plan.Manifest.Files(),
 		Bytes:    snd.plan.Manifest.Total,
+		Resumed:  r.resumedBytes,
 		Duration: time.Since(r.start),
 	}, nil
 }
@@ -209,12 +225,17 @@ func (r *senderRun) setup() error {
 	if err != nil {
 		return fmt.Errorf("creating offer: %w", err)
 	}
-	if err := r.gather(r.pc, offer); err != nil {
+	t, trickle := r.opts.Signaler.(Trickler)
+	offer, forward, err := r.describe(r.pc, offer, trickle, func(c []string, last bool) error {
+		return t.SendCandidates(r.ctx, c, last)
+	})
+	if err != nil {
 		return err
 	}
-	if err := r.opts.Signaler.Send(r.ctx, *r.pc.LocalDescription()); err != nil {
+	if err := r.opts.Signaler.Send(r.ctx, offer); err != nil {
 		return err
 	}
+	r.spawn(forward)
 	answer, err := r.opts.Signaler.Receive(r.ctx)
 	if err != nil {
 		return err
@@ -222,6 +243,9 @@ func (r *senderRun) setup() error {
 	r.rep.Status("Connecting")
 	if err := r.pc.SetRemoteDescription(answer); err != nil {
 		return fmt.Errorf("applying the receiver's reply: %w", err)
+	}
+	if trickle {
+		r.spawn(func() { r.receiveCandidates(t, r.pc) })
 	}
 	if err := r.waitConnected(false); err != nil {
 		return err
@@ -300,12 +324,18 @@ func (r *senderRun) drive(accepted chan struct{}) error {
 	}
 
 	for remaining > 0 {
-		m, err := r.expect(protocol.TypeAck, protocol.TypePeerAnswer)
+		m, err := r.expect(protocol.TypeAck, protocol.TypePeerAnswer, protocol.TypePeerCandidates)
 		if err != nil {
 			return err
 		}
 		if m.T == protocol.TypePeerAnswer {
 			if err := r.deliverAnswer(m); err != nil {
+				return err
+			}
+			continue
+		}
+		if m.T == protocol.TypePeerCandidates {
+			if err := r.deliverCandidates(m); err != nil {
 				return err
 			}
 			continue
@@ -393,17 +423,22 @@ func (r *senderRun) openConnection(c int) {
 		}
 	})
 
+	// Candidates trickle over the control channel after the offer.
 	offer, err := pc.CreateOffer(nil)
+	var forward func()
 	if err == nil {
-		err = r.gather(pc, offer)
+		offer, forward, err = r.describe(pc, offer, true, func(cands []string, last bool) error {
+			return r.sendControl(protocol.Message{T: protocol.TypePeerCandidates, Conn: c, Candidates: cands, Last: last})
+		})
 	}
 	if err == nil {
-		err = r.sendControl(protocol.Message{T: protocol.TypePeerOffer, Conn: c, SDP: pc.LocalDescription().SDP})
+		err = r.sendControl(protocol.Message{T: protocol.TypePeerOffer, Conn: c, SDP: offer.SDP})
 	}
 	if err != nil {
 		p.abandon()
 		return
 	}
+	r.spawn(forward)
 	select {
 	case sdp := <-r.answers[c]:
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
@@ -415,11 +450,17 @@ func (r *senderRun) openConnection(c int) {
 	}
 	timer := time.NewTimer(r.opts.ConnectTimeout)
 	defer timer.Stop()
-	select {
-	case <-opened:
-	case <-timer.C:
-		p.abandon()
-	case <-r.done:
+	for {
+		select {
+		case m := <-r.candidates[c]:
+			addCandidates(pc, m.Candidates)
+			continue
+		case <-opened:
+		case <-timer.C:
+			p.abandon()
+		case <-r.done:
+		}
+		return
 	}
 }
 
@@ -430,10 +471,27 @@ func (r *senderRun) deliverAnswer(m protocol.Message) error {
 	}
 	select {
 	case ch <- m.SDP:
+		r.answered[m.Conn] = true
 		return nil
 	default:
 		return fmt.Errorf("%w: repeated answer for connection %d", protocol.ErrProtocol, m.Conn)
 	}
+}
+
+// deliverCandidates passes the receiver's trickled candidates for an extra
+// connection to openConnection. They must follow its answer, end with one
+// marked Last, and stay within protocol.MaxCandidateMessages.
+func (r *senderRun) deliverCandidates(m protocol.Message) error {
+	ch, ok := r.candidates[m.Conn]
+	if !ok || !r.answered[m.Conn] || r.candidatesDone[m.Conn] {
+		return fmt.Errorf("%w: unexpected candidates for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	if r.candidateMsgs[m.Conn]++; r.candidateMsgs[m.Conn] > protocol.MaxCandidateMessages {
+		return fmt.Errorf("%w: too many candidate messages for connection %d", protocol.ErrProtocol, m.Conn)
+	}
+	r.candidatesDone[m.Conn] = m.Last
+	ch <- m // buffered for MaxCandidateMessages
+	return nil
 }
 
 func (r *senderRun) recordAck(id int) error {

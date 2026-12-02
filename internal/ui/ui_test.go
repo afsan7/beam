@@ -5,8 +5,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/afsan7/beam/internal/protocol"
+	"github.com/afsan7/beam/internal/transfer"
 )
 
 func TestItems(t *testing.T) {
@@ -49,5 +51,15 @@ func TestLargeTransferStillReportsRenames(t *testing.T) {
 	out := buf.String()
 	if strings.Contains(out, "f00") || strings.Contains(out, "f02") || !strings.Contains(out, "album/f01 saved as album/f01-1") {
 		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestFinishRateIgnoresResumedBytes(t *testing.T) {
+	var buf strings.Builder
+	r := New(Plain, io.Discard, &buf, false)
+	r.Finish(transfer.Result{Files: 1, Bytes: 4 << 20, Resumed: 3 << 20, Duration: time.Second}, nil)
+	out := buf.String()
+	if !strings.Contains(out, "3.0 MiB of it from an earlier attempt") || !strings.Contains(out, "(1.0 MiB/s)") {
+		t.Fatalf("summary: %q", out)
 	}
 }

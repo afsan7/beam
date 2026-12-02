@@ -6,6 +6,7 @@ package netconfig
 import (
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -110,6 +111,9 @@ func (c Config) settings() webrtc.SettingEngine {
 		settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 		settings.SetIncludeLoopbackCandidate(true)
 		settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		// Only loopback, so tests never depend on (or use) the machine's
+		// real networks.
+		settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	}
 	return settings
 }
