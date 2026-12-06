@@ -18,3 +18,6 @@ func syncFile(f *os.File) error {
 		}
 	}
 }
+
+// syncFolder flushes a folder's entries, with plain fsync like syncFile.
+func syncFolder(f *os.File) error { return syncFile(f) }
