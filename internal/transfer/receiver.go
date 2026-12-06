@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -396,7 +397,7 @@ func (r *receiverRun) drive() error {
 	allDone := r.files == r.fileCount
 	r.stateMu.Unlock()
 	if allDone {
-		r.markComplete()
+		r.allSaved()
 	}
 
 	// Serve extra-connection offers until every file is saved, then wait for
@@ -544,6 +545,16 @@ func (r *receiverRun) awaitDone() error {
 			return errFinished
 		}
 	}
+}
+
+// allSaved flushes every published name and new folder to disk, then marks
+// the transfer complete. It runs before the last ack, which lets the sender
+// report success.
+func (r *receiverRun) allSaved() {
+	stop := r.heartbeat() // syncing many folders can take a while
+	r.store.SyncFolders()
+	stop()
+	r.markComplete()
 }
 
 // markComplete records that every file is received. It may be called more
@@ -740,8 +751,13 @@ func (r *receiverRun) saved(e protocol.Entry, dest string, ack bool) error {
 	r.files++
 	last := r.files == r.fileCount
 	r.stateMu.Unlock()
+	if !ack {
+		// Saved by an earlier attempt, which may have failed before
+		// syncing its folders.
+		r.store.MarkChanged(path.Dir(dest))
+	}
 	if last {
-		r.markComplete()
+		r.allSaved()
 	}
 	if ack {
 		if err := r.sendControl(protocol.Message{T: protocol.TypeAck, ID: e.ID}); err != nil {

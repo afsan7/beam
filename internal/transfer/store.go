@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,6 +30,9 @@ var ErrChecksumMismatch = errors.New("checksum mismatch")
 
 // errWrite marks local failures to stage or publish a file.
 var errWrite = errors.New("write failed")
+
+// errNoRenameExcl means renames that refuse to replace are unavailable here.
+var errNoRenameExcl = errors.New("no-replace rename unsupported")
 
 // writeBufferSize is how much of a segment is buffered between writes.
 const writeBufferSize = 1 << 20
@@ -52,9 +56,37 @@ type Store struct {
 	// turns resuming off.
 	lockErr error
 
+	// noRenameExcl is set once the file system refuses no-replace renames;
+	// publish then links and unlinks instead.
+	noRenameExcl atomic.Bool
+
 	mu     sync.Mutex
 	open   map[*Partial]struct{}
 	closed bool
+	// folders holds the staging folders and the output root, kept open so
+	// per-file operations need no path walk (see folderLocked). They stay
+	// usable until Close has waited for files being committed.
+	folders       map[string]*folder
+	foldersClosed bool
+	// changed holds the folders (slash-separated, relative to the output
+	// root) whose entries changed since the last SyncFolders; outside holds
+	// folders outside the root to sync with them: the parents of the output
+	// directory and of any folders Prepare made on the way to it.
+	changed map[string]bool
+	outside []string
+	// syncMu lets one SyncFolders run at a time, so a second caller returns
+	// only once the folders the first took are flushed.
+	syncMu sync.Mutex
+	// beforePublish, if set, runs in Commit just before publishing (tests).
+	beforePublish func()
+}
+
+// folder is a folder kept open for the store's lifetime: as a root, for
+// operations on the files directly in it, and (where publishing renames) as a
+// handle.
+type folder struct {
+	root *os.Root
+	f    *os.File
 }
 
 // NewStore returns a store for the output directory dir. Nothing is created
@@ -66,6 +98,14 @@ func NewStore(dir string) *Store {
 // Prepare creates the output directory (if missing) and the staging
 // directory. Call it only after the user has accepted the transfer.
 func (s *Store) Prepare() error {
+	// An earlier attempt may have made the output directory, so its parent
+	// is always synced.
+	outside := []string{filepath.Dir(s.dir)}
+	for _, d := range missingDirs(s.dir) {
+		if parent := filepath.Dir(d); parent != outside[len(outside)-1] {
+			outside = append(outside, parent)
+		}
+	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return fmt.Errorf("%w: creating output directory: %v", errWrite, err)
 	}
@@ -94,8 +134,26 @@ func (s *Store) Prepare() error {
 	}
 	s.mu.Lock()
 	s.root = root
+	s.outside = outside
 	s.mu.Unlock()
 	return nil
+}
+
+// missingDirs returns dir and each folder above it that does not exist yet,
+// deepest first: the folders MkdirAll(dir) would create.
+func missingDirs(dir string) []string {
+	var out []string
+	for {
+		if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+			return out
+		}
+		out = append(out, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return out
+		}
+		dir = parent
+	}
 }
 
 // Close releases the store. With keep, unpublished files and the session
@@ -118,6 +176,18 @@ func (s *Store) Close(keep bool) error {
 			p.Abort()
 		}
 	}
+	// Every file being committed has now finished (Abort and detach wait
+	// for it), so the folders can close.
+	s.mu.Lock()
+	folders := s.folders
+	s.folders, s.foldersClosed = nil, true
+	s.mu.Unlock()
+	for _, d := range folders {
+		if d.f != nil {
+			_ = d.f.Close()
+		}
+		_ = d.root.Close()
+	}
 	if root == nil {
 		return nil
 	}
@@ -136,45 +206,43 @@ func (s *Store) Close(keep bool) error {
 // continued: the session folder belongs to this transfer alone.
 func (s *Store) Create(e protocol.Entry, dest string) (*Partial, error) {
 	if s.session != "" {
-		name := s.partName(e.ID)
-		flags := os.O_RDWR | os.O_CREATE
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.closed || s.root == nil {
-			return nil, fmt.Errorf("%w: store is closed", errWrite)
-		}
-		f, err := s.root.OpenFile(localPath(name), flags, 0o600)
-		if err != nil {
-			return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
-		}
-		p := &Partial{store: s, entry: e, dest: dest, name: localPath(name), f: f}
-		s.open[p] = struct{}{}
-		return p, nil
+		return s.create(e, dest, localPath(s.partName(e.ID)), os.O_RDWR|os.O_CREATE)
 	}
 	for range 8 {
 		var b [8]byte
 		_, _ = rand.Read(b[:])
 		name := StagingDir + "/" + hex.EncodeToString(b[:]) + ".part"
-		s.mu.Lock()
-		if s.closed || s.root == nil {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("%w: store is closed", errWrite)
-		}
-		f, err := s.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		p, err := s.create(e, dest, localPath(name), os.O_RDWR|os.O_CREATE|os.O_EXCL)
 		if errors.Is(err, fs.ErrExist) {
-			s.mu.Unlock()
 			continue
 		}
-		if err != nil {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
-		}
-		p := &Partial{store: s, entry: e, dest: dest, name: name, f: f}
-		s.open[p] = struct{}{}
-		s.mu.Unlock()
-		return p, nil
+		return p, err
 	}
 	return nil, fmt.Errorf("%w: could not choose a unique staging file name", errWrite)
+}
+
+// create opens the staging file name (relative to the output root) for e.
+func (s *Store) create(e protocol.Entry, dest, name string, flags int) (*Partial, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.root == nil {
+		return nil, fmt.Errorf("%w: store is closed", errWrite)
+	}
+	dir, err := s.folderLocked(filepath.Dir(name))
+	if err != nil {
+		return nil, fmt.Errorf("%w: opening staging folder: %v", errWrite, err)
+	}
+	base := filepath.Base(name)
+	f, err := dir.root.OpenFile(base, flags, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: creating staging file: %v", errWrite, err)
+	}
+	p := &Partial{store: s, entry: e, dest: dest, name: name, dir: dir, base: base, f: f}
+	s.open[p] = struct{}{}
+	return p, nil
 }
 
 // Mkdir creates the directory dir (and its parents) inside a folder that
@@ -183,6 +251,7 @@ func (s *Store) Mkdir(dir string, mode uint32) error {
 	if err := s.root.MkdirAll(localPath(dir), dirPerm(mode)); err != nil {
 		return fmt.Errorf("%w: creating folder: %v", errWrite, err)
 	}
+	s.MarkChanged(path.Dir(dir))
 	return nil
 }
 
@@ -194,6 +263,7 @@ func (s *Store) ReserveDir(name string, mode uint32) (bool, error) {
 	err := s.root.Mkdir(localPath(name), dirPerm(mode))
 	switch {
 	case err == nil:
+		s.MarkChanged(path.Dir(name))
 		return true, nil
 	case errors.Is(err, fs.ErrExist):
 		return false, nil
@@ -207,12 +277,22 @@ func (s *Store) forget(p *Partial) {
 	s.mu.Unlock()
 }
 
-// publish moves the staged file tmp to rel, or to the first free "name-N"
+// publish moves the staged file p to rel, or to the first free "name-N"
 // variant if rel is taken. It never replaces an existing file.
-func (s *Store) publish(tmp, rel string) (string, error) {
-	if dir := path.Dir(rel); dir != "." {
+func (s *Store) publish(p *Partial, rel string) (string, error) {
+	tmp := p.name
+	dir := path.Dir(rel) // the same for every numbered variant
+	if dir != "." {
 		if err := s.root.MkdirAll(localPath(dir), 0o755); err != nil {
 			return "", fmt.Errorf("%w: creating directory: %v", errWrite, err)
+		}
+	}
+	var renamer *renamer
+	if haveRenameExcl && !s.noRenameExcl.Load() {
+		// If the folder cannot be opened, linking may still work.
+		if r, err := s.newRenamer(p, rel); err == nil {
+			defer r.close()
+			renamer = r
 		}
 	}
 	for i := 0; i < 10000; i++ {
@@ -221,9 +301,24 @@ func (s *Store) publish(tmp, rel string) (string, error) {
 			continue // a file named like the staging directory
 		}
 		local := localPath(candidate)
+		if renamer != nil {
+			err := renamer.rename(filepath.Base(local))
+			switch {
+			case err == nil:
+				s.MarkChanged(dir)
+				return candidate, nil
+			case errors.Is(err, fs.ErrExist):
+				continue
+			case errors.Is(err, errNoRenameExcl):
+				s.noRenameExcl.Store(true)
+			}
+			// Anything else may be particular to renames: let linking try.
+			renamer = nil
+		}
 		err := s.root.Link(tmp, local)
 		if err == nil {
-			_ = s.root.Remove(tmp)
+			_ = p.dir.root.Remove(p.base)
+			s.MarkChanged(dir)
 			return candidate, nil
 		}
 		if errors.Is(err, fs.ErrExist) {
@@ -243,9 +338,137 @@ func (s *Store) publish(tmp, rel string) (string, error) {
 			_ = s.root.Remove(local)
 			return "", fmt.Errorf("%w: publishing file: %v", errWrite, err)
 		}
+		s.MarkChanged(dir)
 		return candidate, nil
 	}
 	return "", fmt.Errorf("%w: no free name for %q", errWrite, rel)
+}
+
+// MarkChanged records that entries in the folder dir (slash-separated,
+// relative to the output root) changed, so SyncFolders flushes it and every
+// folder above it, which holds the entries of any new folders on the way.
+func (s *Store) MarkChanged(dir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil {
+		s.changed = map[string]bool{}
+	}
+	for {
+		if s.changed[dir] {
+			return // and so are the folders above it
+		}
+		s.changed[dir] = true
+		if dir == "." {
+			return
+		}
+		dir = path.Dir(dir)
+	}
+}
+
+// SyncFolders flushes every folder MarkChanged recorded since the last call,
+// and the parents of the output directory and any folders Prepare made on
+// the way to it (see outside), so published names
+// and new folders survive a crash. Syncing once at the end rather than per
+// file keeps small files fast; a transfer interrupted before then is not
+// reported as successful, and resuming re-checks what is on disk.
+//
+// It is best effort: every file is already saved by now, so a folder that
+// was moved away meanwhile, or a file system that cannot sync folders, must
+// not turn the transfer into a failure.
+func (s *Store) SyncFolders() {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.mu.Lock()
+	dirs, outside, root := s.changed, s.outside, s.root
+	s.changed, s.outside = nil, nil
+	s.mu.Unlock()
+	for dir := range dirs {
+		local := "." // localPath would rename "." on Windows
+		if dir != "." {
+			local = localPath(dir)
+		}
+		if f, err := root.Open(local); err == nil {
+			_ = syncFolder(f)
+			_ = f.Close()
+		}
+	}
+	for _, dir := range outside {
+		if f, err := os.Open(dir); err == nil {
+			_ = syncFolder(f)
+			_ = f.Close()
+		}
+	}
+}
+
+// renamer publishes one staged file by renaming it, in a single step that
+// never replaces anything, into the folder it belongs in.
+type renamer struct {
+	from, to *os.File
+	name     string // the staged file's name in from
+	closeTo  bool
+}
+
+// newRenamer prepares to publish p into the folder of rel. The output root
+// stays open for the store's lifetime; any other folder is opened (through
+// the root) for this file only, so a folder moved during the transfer is
+// never written into later.
+func (s *Store) newRenamer(p *Partial, rel string) (*renamer, error) {
+	r := &renamer{from: p.dir.f, name: p.base}
+	if dir := path.Dir(rel); dir == "." {
+		s.mu.Lock()
+		top, err := s.folderLocked(".")
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		r.to = top.f
+	} else {
+		f, err := s.root.Open(localPath(dir))
+		if err != nil {
+			return nil, err
+		}
+		r.to, r.closeTo = f, true
+	}
+	return r, nil
+}
+
+func (r *renamer) rename(name string) error {
+	return renameNoReplace(r.from, r.name, r.to, name)
+}
+
+func (r *renamer) close() {
+	if r.closeTo {
+		_ = r.to.Close()
+	}
+}
+
+// folderLocked returns the folder dir (relative to the output root), opened
+// once and kept until Close. It is only used for folders Beam made or owns:
+// the staging folders and the root itself. The caller holds s.mu.
+func (s *Store) folderLocked(dir string) (*folder, error) {
+	if s.foldersClosed || s.root == nil {
+		return nil, errors.New("store is closed")
+	}
+	if d := s.folders[dir]; d != nil {
+		return d, nil
+	}
+	root, err := s.root.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	var f *os.File
+	if haveRenameExcl {
+		if f, err = root.Open("."); err != nil {
+			_ = root.Close()
+			return nil, err
+		}
+	}
+	if s.folders == nil {
+		s.folders = map[string]*folder{}
+	}
+	d := &folder{root: root, f: f}
+	s.folders[dir] = d
+	return d, nil
 }
 
 // numbered returns rel for i == 0, otherwise rel with "-i" before the
@@ -303,8 +526,10 @@ func dirPerm(mode uint32) os.FileMode  { return os.FileMode(mode)&0o755 | 0o700 
 type Partial struct {
 	store *Store
 	entry protocol.Entry
-	dest  string // where to publish, relative to the output root
-	name  string
+	dest  string  // where to publish, relative to the output root
+	name  string  // the staged file, relative to the output root
+	dir   *folder // the staging folder, holding the file as base
+	base  string
 	f     *os.File
 
 	mu     sync.Mutex
@@ -401,22 +626,25 @@ func (p *Partial) Commit() (string, error) {
 	if cerr := p.f.Close(); err == nil {
 		err = cerr
 	}
-	root := p.store.root
+	dir := p.dir.root
 	if err != nil {
-		_ = root.Remove(p.name)
+		_ = dir.Remove(p.base)
 		return "", fmt.Errorf("%w: %v", errWrite, err)
 	}
-	if err := root.Chmod(p.name, filePerm(p.entry.Mode)); err != nil {
-		_ = root.Remove(p.name)
+	if err := dir.Chmod(p.base, filePerm(p.entry.Mode)); err != nil {
+		_ = dir.Remove(p.base)
 		return "", fmt.Errorf("%w: setting permissions: %v", errWrite, err)
 	}
 	if p.entry.MTime != 0 {
 		mtime := time.Unix(0, p.entry.MTime)
-		_ = root.Chtimes(p.name, time.Now(), mtime) // best effort
+		_ = dir.Chtimes(p.base, time.Now(), mtime) // best effort
 	}
-	dest, err := p.store.publish(p.name, p.dest)
+	if p.store.beforePublish != nil {
+		p.store.beforePublish()
+	}
+	dest, err := p.store.publish(p, p.dest)
 	if err != nil {
-		_ = root.Remove(p.name)
+		_ = dir.Remove(p.base)
 		return "", err
 	}
 	return dest, nil
@@ -443,6 +671,6 @@ func (p *Partial) Abort() {
 	}
 	p.closed = true
 	_ = p.f.Close()
-	_ = p.store.root.Remove(p.name)
+	_ = p.dir.root.Remove(p.base)
 	p.store.forget(p)
 }

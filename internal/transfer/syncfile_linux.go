@@ -6,8 +6,8 @@ import (
 )
 
 // syncFile flushes f's data to the storage device. Like the other platforms'
-// syncFile it covers the file's contents only; the directory entry created
-// when the file is published is not separately synced.
+// syncFile it covers the file's contents only; the folders files are
+// published into are synced once at the end (Store.SyncFolders).
 func syncFile(f *os.File) error {
 	for {
 		err := syscall.Fdatasync(int(f.Fd()))
@@ -16,3 +16,6 @@ func syncFile(f *os.File) error {
 		}
 	}
 }
+
+// syncFolder flushes a folder's entries.
+func syncFolder(f *os.File) error { return f.Sync() }
