@@ -1,0 +1,43 @@
+package rendezvous
+
+// words is the code word list: 256 short, distinct, lowercase words, none a
+// prefix of another. Two words give 16 bits, so a guesser who gets one try
+// per code succeeds 1 time in 65,536.
+var words = [256]string{
+	"acid", "acorn", "actor", "adobe", "agent", "alarm", "album", "alley",
+	"amber", "anchor", "angle", "ankle", "anvil", "apple", "apron", "arch",
+	"arena", "arrow", "atlas", "attic", "autumn", "bacon", "badge", "bagel",
+	"bamboo", "banjo", "barn", "basil", "beach", "beacon", "bean", "bear",
+	"beetle", "bench", "berry", "biscuit", "bison", "blade", "blanket",
+	"blossom", "boat", "bonnet", "boot", "bottle", "bracket", "brick",
+	"bridge", "broom", "bucket", "buffalo", "bugle", "button", "cabin",
+	"cactus", "camel", "candle", "canoe", "canyon", "carpet", "carrot",
+	"castle", "cedar", "cello", "chalk", "cherry", "chess", "cider", "cinema",
+	"circle", "clock", "cloud", "clover", "cobalt", "cobra", "coffee",
+	"comet", "copper", "coral", "cotton", "cradle", "crayon", "cricket",
+	"crystal", "cumin", "daisy", "dancer", "delta", "desert", "diamond",
+	"dinner", "dolphin", "donkey", "dragon", "drum", "eagle", "easel", "echo",
+	"elbow", "ember", "engine", "falcon", "feather", "fern", "fiddle",
+	"finch", "flute", "forest", "fossil", "fountain", "fox", "frost",
+	"garden", "garlic", "gecko", "ginger", "glacier", "globe", "goblet",
+	"grape", "gravel", "guitar", "hammer", "harbor", "harp", "hazel", "hedge",
+	"helmet", "heron", "honey", "hornet", "igloo", "island", "ivory",
+	"jacket", "jaguar", "jasmine", "jelly", "jigsaw", "juniper", "kayak",
+	"kernel", "kettle", "kiwi", "koala", "ladder", "lagoon", "lantern",
+	"laptop", "lemon", "lily", "lizard", "lobster", "locket", "lotus",
+	"magnet", "mango", "maple", "marble", "meadow", "melon", "mint", "mirror",
+	"mitten", "monkey", "mosaic", "muffin", "nectar", "needle", "nickel",
+	"noodle", "nutmeg", "oasis", "ocean", "olive", "onion", "orbit", "orchid",
+	"otter", "oyster", "paddle", "panda", "parrot", "peach", "pebble",
+	"pepper", "piano", "pigeon", "pillow", "pilot", "planet", "plum",
+	"pocket", "poppy", "puzzle", "quartz", "quill", "rabbit", "radar",
+	"radish", "raven", "ribbon", "river", "robin", "rocket", "saddle",
+	"salmon", "sandal", "saturn", "scarf", "shadow", "shovel", "silver",
+	"sketch", "sleigh", "socket", "spider", "spoon", "squash", "stamp",
+	"statue", "sugar", "summit", "sunset", "swan", "table", "tango", "teapot",
+	"temple", "thunder", "tiger", "timber", "toast", "tomato", "torch",
+	"tower", "tractor", "trumpet", "tulip", "tunnel", "turtle", "umbrella",
+	"valley", "velvet", "violin", "volcano", "waffle", "wagon", "walnut",
+	"walrus", "whistle", "willow", "window", "wizard", "yogurt", "zebra",
+	"zipper",
+}
