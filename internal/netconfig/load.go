@@ -334,7 +334,7 @@ func (l Loaded) Describe() []string {
 		lines = append(lines, "Relay only: yes")
 	}
 	if l.Server == "" {
-		lines = append(lines, "Pairing server: none (codes are copied and pasted)")
+		lines = append(lines, "Pairing server: none (codes work on the same network)")
 	} else {
 		lines = append(lines, "Pairing server: "+l.Server)
 	}

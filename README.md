@@ -45,6 +45,18 @@ Once released, `go install github.com/afsan7/beam/cmd/beam@latest` also works.
 
 Run `beam version` to check.
 
+### Shell completion and manual page
+
+```sh
+echo 'source <(beam completion bash)' >> ~/.bashrc      # bash
+echo 'source <(beam completion zsh)' >> ~/.zshrc        # zsh, after compinit
+beam completion fish > ~/.config/fish/completions/beam.fish
+beam man > /usr/local/share/man/man1/beam.1             # then: man beam
+```
+
+Completion knows the commands, their flags, and your paired computers' names
+(for `--to`, `--from`, and `beam devices`).
+
 ## Sending files
 
 The two computers find each other with a short **pairing code**, by
@@ -58,6 +70,7 @@ With no pairing server set, codes work between computers on the same network
 
 ```sh
 beam send report.pdf photos/          # prints a code such as 42-harbor-lantern
+                                      # (--qr also draws it as a QR code)
 beam receive 42-harbor-lantern        # on the other computer
 ```
 
@@ -103,7 +116,8 @@ With `--manual`, the computers exchange two blocks of text instead, which
 works with no pairing server and across networks:
 
 1. Run `beam send --manual file.zip`. It prints an **offer**, one long line.
-2. Run `beam receive` on the other computer and paste the offer.
+2. Run `beam receive --manual` on the other computer and paste the offer
+   (plain `beam receive` also takes it at its code prompt).
 3. `beam receive` prints a **reply**. Paste it back into `beam send`.
 
 Send the text any way you like, for example by chat or email. Neither block
@@ -122,13 +136,13 @@ Each saves the other under the name it offers (the computer's name, or
 `--name`); choose your own with `--as`. From then on:
 
 ```sh
-beam receive --inbox                 # on the laptop: wait for transfers
+beam inbox                           # on the laptop: wait for transfers
 beam send --to laptop report.pdf     # on the desktop
 ```
 
-`--inbox` keeps receiving from any paired computer, one transfer after another,
-until you press Ctrl-C; `beam receive --from desktop` takes just one transfer
-from one computer. Beam still asks before saving anything, unless you add
+`beam inbox` (the same as `beam receive --inbox`) keeps receiving from any
+paired computer, one transfer after another, until you press Ctrl-C;
+`beam receive --from desktop` takes just one transfer from one computer. Beam still asks before saving anything, unless you add
 `--yes`. Whichever side starts first waits for the other (up to 10 minutes for
 `send --to`).
 
@@ -144,9 +158,29 @@ announcements carry a fresh random value each time, so other people on the
 network cannot tell which devices are paired or follow one from network to
 network.
 
-`beam devices` lists paired computers; `beam devices rename OLD NEW` and
+`beam devices` lists paired computers (`--json` for scripts: names and pairing
+dates, never secrets); `beam devices rename OLD NEW` and
 `beam devices remove NAME` change them. Removing a device on one side stops
 this side from meeting it; remove it on both to undo a pairing.
+
+#### An inbox in the background
+
+```sh
+beam inbox install                   # into ~/Beam on macOS, ~/Downloads on Linux; or --out FOLDER
+beam inbox status
+beam inbox uninstall
+```
+
+This runs the inbox whenever you are logged in: a launchd agent on macOS
+(log in `~/Library/Logs/beam-inbox.log`), a systemd user service on Linux
+(`journalctl --user -u beam-inbox`; add `loginctl enable-linger` to keep it
+running after you log out). macOS does not let background programs use
+Downloads, Documents, or Desktop without permission, hence `~/Beam` there; to
+use one of those, give `--out` and allow `beam` in System Settings, Privacy &
+Security, Files and Folders. It saves **without asking**, since only computers
+you paired can reach it, and never overwrites anything. It reads the config
+file but not `BEAM_*` variables from your shell, so keep a pairing server or
+relay in the config file. Not available on Windows yet.
 
 ### What gets sent
 
@@ -160,8 +194,8 @@ this side from meeting it; remove it on both to undo a pairing.
 
 ## Receiving files
 
-`beam receive` saves into the current folder. Use `--out` (`-o`) to choose
-another.
+`beam receive CODE` saves into the current folder; without a code it asks for
+one. Use `--out` (`-o`) to choose another folder.
 
 - Before anything is written, Beam shows what is coming and asks
   `Accept? [y/n]`. Use `--yes` (`-y`) to accept without asking.
@@ -320,9 +354,11 @@ a missing password only when that can't be ambiguous.
 
 ## Scripting
 
-- **stdout carries only the code or offer** (and, for `beam devices`, the
-  list). Everything else (prompts,
-  progress, messages) goes to stderr, so you can capture or pipe the code.
+- For `send`, `receive`, and `pair`, **stdout carries only the code or offer**. Everything else (prompts, progress, messages) goes to stderr, so you
+  can capture or pipe the code. In a terminal, where stdout and stderr are the
+  same screen, the code is shown once, with the instructions.
+- **`beam devices --json`** lists paired computers as a JSON array of
+  `{"name", "paired"}`.
 - **`--json`** writes one JSON event per line to stdout:
 
   | Event | Meaning |
@@ -344,7 +380,7 @@ a missing password only when that can't be ambiguous.
 | --- | --- |
 | 0 | every file was confirmed saved on the receiving computer |
 | 1 | the transfer failed; the message says why |
-| 2 | wrong command, flags, or settings |
+| 2 | wrong command, flags, or settings, or input such as a missing file or a mistyped code |
 | 3 | the receiver declined |
 | 130 | interrupted with Ctrl-C |
 
@@ -354,11 +390,14 @@ a missing password only when that can't be ambiguous.
 beam send [flags] <file or folder>...
 beam receive [flags] [code]
 beam pair [flags] [code]
-beam devices [remove NAME | rename OLD NEW]
+beam devices [--json] [remove NAME | rename OLD NEW]
+beam inbox [flags] | install [--out DIR] | uninstall | status
 beam server [flags]
 beam config [flags]
+beam completion bash | zsh | fish
+beam man
 beam version
-beam help
+beam help [command]
 ```
 
 Flags for `send` and `receive`:
@@ -370,6 +409,7 @@ Flags for `send` and `receive`:
 | `--to NAME` (send) | | send to a paired computer |
 | `--from NAME` (receive) | | receive one transfer from a paired computer |
 | `--inbox` (receive) | off | keep receiving from any paired computer |
+| `--qr` (send) | off | also draw the receive command as a QR code |
 | `--parallel` (send) | `4` | connections to use at once (1–8) |
 | `--out`, `-o` (receive) | `.` | folder to save into |
 | `--yes`, `-y` (receive) | off | accept without asking |
@@ -381,9 +421,11 @@ Flags for `send` and `receive`:
 | `--stun`, `--no-stun`, `--turn`, `--turn-user`, `--relay-only`, `--config` | | see [Networks and relays](#networks-and-relays) |
 
 `beam pair` takes `--name` (what this computer calls itself, by default its
-host name) and `--as` (what to save the other one as), plus `--server`.
+host name), `--as` (what to save the other one as), and `--qr`, plus
+`--server`.
 
-`beam help` and `beam <command> -h` print the same information.
+`beam help <command>` and `beam <command> -h` print the same information, and
+`beam man` all of it as a manual page.
 
 ## How it works
 

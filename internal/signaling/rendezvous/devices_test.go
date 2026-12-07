@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -351,4 +354,19 @@ func TestMeetPairsOnlyOppositeRoles(t *testing.T) {
 	}
 	a.ch.Close()
 	b.ch.Close()
+}
+
+func TestConnLostMessage(t *testing.T) {
+	const base = "lost the connection to the pairing server or the other side"
+	for err, want := range map[error]string{
+		fmt.Errorf("failed to get reader: failed to read frame header: %w", io.EOF):    base,
+		websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "too big"}: base + " (closed: too big)",
+		websocket.CloseError{Code: websocket.StatusGoingAway}:                          base + " (closed with status 1001)",
+		errors.New("failed to read: tls: bad record MAC"):                              base + " (tls: bad record MAC)",
+	} {
+		got := connLost{err}
+		if got.Error() != want || !errors.Is(got, err) {
+			t.Errorf("%v: %q", err, got.Error())
+		}
+	}
 }
