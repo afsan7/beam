@@ -1,0 +1,46 @@
+# Builds release archives for a tag: goreleaser release --clean
+# (the Release workflow runs it). Try it locally with:
+#   goreleaser release --snapshot --clean
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+    # Completion scripts and the manual page ship in every archive.
+    - sh -c 'rm -rf extras && mkdir -p extras/completions && go run -ldflags "-X main.version={{ .Version }}" ./cmd/beam man > extras/beam.1 && for s in bash zsh fish; do go run ./cmd/beam completion $s > extras/completions/beam.$s; done'
+
+builds:
+  - main: ./cmd/beam
+    binary: beam
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "beam_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - extras/beam.1
+      - extras/completions/*
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^Merge"
+
+release:
+  draft: true # check it on GitHub, then publish
+  prerelease: auto
