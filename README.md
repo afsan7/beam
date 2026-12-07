@@ -35,13 +35,17 @@ Received 312 files, 4.1 GiB in 41.2s (101.9 MiB/s)
 
 ## Install
 
-Beam needs [Go](https://go.dev/dl/) 1.25 or newer. From a checkout:
+Download the archive for your system from the
+[releases page](https://github.com/afsan7/beam/releases), check it against
+`checksums.txt`, and put `beam` (`beam.exe` on Windows) somewhere on your
+`PATH`. Each archive also holds the manual page (`extras/beam.1`) and shell
+completion scripts (`extras/completions/`).
+
+Or build it with [Go](https://go.dev/dl/) 1.25 or newer:
 
 ```sh
-go build -o beam ./cmd/beam
+go install github.com/afsan7/beam/cmd/beam@latest
 ```
-
-Once released, `go install github.com/afsan7/beam/cmd/beam@latest` also works.
 
 Run `beam version` to check.
 
