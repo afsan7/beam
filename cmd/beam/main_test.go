@@ -99,7 +99,10 @@ func runCLIPair(t *testing.T, ctx context.Context, sendArgs, recvArgs []string, 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); sres.code = sEnv.run(ctx, append([]string{"send", "--manual"}, sendArgs...)) }()
-	go func() { defer wg.Done(); rres.code = rEnv.run(ctx, append([]string{"receive"}, recvArgs...)) }()
+	go func() {
+		defer wg.Done()
+		rres.code = rEnv.run(ctx, append([]string{"receive", "--manual"}, recvArgs...))
+	}()
 
 	offer := sOut.next(t)
 	go func() { _, _ = io.WriteString(rInW, offer+"\n\n"+receiverInput) }() // stray Enter after the paste
@@ -403,6 +406,12 @@ func TestCLIConfig(t *testing.T) {
 // TestMain keeps the CLI tests away from the developer's own config file and
 // BEAM_* environment.
 func TestMain(m *testing.M) {
+	// The test binary stands in for beam when a test runs a shell script
+	// that calls it (see TestBashCompletion).
+	if os.Getenv("BEAM_TEST_AS_CLI") == "1" {
+		os.Unsetenv("BEAM_TEST_AS_CLI")
+		main()
+	}
 	home, err := os.MkdirTemp("", "beam-cli-test")
 	if err != nil {
 		panic(err)

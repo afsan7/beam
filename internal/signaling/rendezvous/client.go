@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -676,6 +677,37 @@ func send(ctx context.Context, ws *websocket.Conn, f frame) error {
 	return nil
 }
 
+// connLost is a broken connection to the pairing server. Its message is
+// for people, with a short cause unless the connection simply closed; the
+// WebSocket error stays reachable through errors.Is.
+type connLost struct{ err error }
+
+func (e connLost) Error() string {
+	const msg = "lost the connection to the pairing server or the other side"
+	var ce websocket.CloseError
+	switch {
+	case errors.As(e.err, &ce) && ce.Reason != "":
+		return fmt.Sprintf("%s (closed: %s)", msg, ce.Reason)
+	case errors.As(e.err, &ce):
+		return fmt.Sprintf("%s (closed with status %d)", msg, int(ce.Code))
+	case errors.Is(e.err, io.EOF), errors.Is(e.err, io.ErrUnexpectedEOF), errors.Is(e.err, net.ErrClosed):
+		return msg
+	}
+	// Anything else (TLS, a reset, a limit) may help with troubleshooting;
+	// drop the WebSocket library's "failed to ...: " wrapping.
+	cause := e.err.Error()
+	for strings.HasPrefix(cause, "failed to ") {
+		_, rest, ok := strings.Cut(cause, ": ")
+		if !ok {
+			break
+		}
+		cause = rest
+	}
+	return fmt.Sprintf("%s (%s)", msg, cause)
+}
+
+func (e connLost) Unwrap() error { return e.err }
+
 // recv returns the next frame, turning error frames into serverError.
 func recv(ctx context.Context, ws *websocket.Conn) (frame, error) {
 	var f frame
@@ -684,7 +716,7 @@ func recv(ctx context.Context, ws *websocket.Conn) (frame, error) {
 		if ctx.Err() != nil {
 			return f, ctx.Err()
 		}
-		return f, fmt.Errorf("lost the connection to the pairing server or the other side: %w", err)
+		return f, connLost{err}
 	}
 	if err := json.Unmarshal(data, &f); err != nil {
 		return f, fmt.Errorf("unexpected reply from the pairing server")

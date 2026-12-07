@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -25,6 +27,7 @@ import (
 	"github.com/afsan7/beam/internal/signaling/rendezvous"
 	"github.com/afsan7/beam/internal/transfer"
 	"github.com/afsan7/beam/internal/ui"
+	"github.com/pion/webrtc/v4"
 	"golang.org/x/term"
 )
 
@@ -47,10 +50,11 @@ func main() {
 		stop() // a second interrupt terminates immediately
 	}()
 	env := &env{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
-		tty:    term.IsTerminal(int(os.Stderr.Fd())),
+		stdin:     os.Stdin,
+		stdout:    os.Stdout,
+		stderr:    os.Stderr,
+		tty:       term.IsTerminal(int(os.Stderr.Fd())),
+		stdoutTTY: term.IsTerminal(int(os.Stdout.Fd())),
 	}
 	code := env.run(ctx, os.Args[1:])
 	stop()
@@ -61,7 +65,8 @@ func main() {
 type env struct {
 	stdin          io.Reader
 	stdout, stderr io.Writer
-	tty            bool
+	// tty is set when stderr is a terminal, stdoutTTY when stdout is.
+	tty, stdoutTTY bool
 	// newPeer overrides network configuration (tests use loopback).
 	newPeer transfer.PeerFactory
 	// getenv reads the environment; nil means os.Getenv.
@@ -73,18 +78,39 @@ type env struct {
 	lan lan.Options
 	// devices overrides the directory of saved devices (tests).
 	devices string
+	// For the background inbox (tests): the home folder, the operating
+	// system, the beam to run, and a stand-in for running launchctl or
+	// systemctl.
+	home, goos, executable string
+	runCmd                 func(args []string) ([]byte, error)
 }
 
-// errUsageShown exits with the usage status after usage was already printed.
-var errUsageShown = errors.New("usage shown")
+// errUsageShown exits with the usage status after usage was already printed;
+// errHelpShown exits successfully after help was printed.
+var (
+	errUsageShown = errors.New("usage shown")
+	errHelpShown  = errors.New("help shown")
+)
 
-type usageError struct{ msg string }
+// usageError is a mistake on the command line (exit status 2). Input
+// mistakes, such as a missing file or a mistyped code, get no usage hint.
+type usageError struct {
+	msg   string
+	input bool
+}
 
 func (e usageError) Error() string { return e.msg }
 
-func usagef(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
+func usagef(format string, args ...any) error { return usageError{msg: fmt.Sprintf(format, args...)} }
+
+func inputf(format string, args ...any) error {
+	return usageError{msg: fmt.Sprintf(format, args...), input: true}
+}
 
 func (e *env) run(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "recv" {
+		args = append([]string{"receive"}, args[1:]...) // the short alias
+	}
 	err := e.dispatch(ctx, args)
 	if err == nil {
 		return exitOK
@@ -94,11 +120,23 @@ func (e *env) run(ctx context.Context, args []string) int {
 	var uerr usageError
 	switch {
 	case errors.Is(err, flag.ErrHelp):
+		if s, ok := findSpec(args[0]); ok {
+			printCommandUsage(e.stderr, s, specFlags(s))
+		}
 		return exitOK
 	case errors.Is(err, errUsageShown):
 		return exitUsage
+	case errors.Is(err, errHelpShown):
+		return exitOK
 	case errors.As(err, &uerr):
-		fmt.Fprintf(e.stderr, "beam: %s\nRun 'beam help' for usage.\n", msg)
+		fmt.Fprintf(e.stderr, "beam: %s\n", msg)
+		if !uerr.input {
+			hint := "beam help"
+			if s, ok := findSpec(args[0]); ok && !s.hidden && s.name != "help" {
+				hint = "beam " + s.name + " -h"
+			}
+			fmt.Fprintf(e.stderr, "Run '%s' for usage.\n", hint)
+		}
 		return exitUsage
 	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
 		fmt.Fprintln(e.stderr, "beam: interrupted")
@@ -128,6 +166,14 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
+		if len(args) > 1 {
+			s, ok := findSpec(args[1])
+			if !ok || s.hidden {
+				return usagef("help: unknown command %q", args[1])
+			}
+			printCommandUsage(e.stdout, s, specFlags(s))
+			return nil
+		}
 		printUsage(e.stdout)
 		return nil
 	case "version", "--version", "-v":
@@ -135,7 +181,7 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 		return nil
 	case "send":
 		return e.send(ctx, args[1:])
-	case "receive", "recv":
+	case "receive":
 		return e.receive(ctx, args[1:])
 	case "server":
 		return e.server(ctx, args[1:])
@@ -145,6 +191,14 @@ func (e *env) dispatch(ctx context.Context, args []string) error {
 		return e.pair(ctx, args[1:])
 	case "devices":
 		return e.devicesCmd(args[1:])
+	case "inbox":
+		return e.inbox(ctx, args[1:])
+	case "completion":
+		return e.completion(args[1:])
+	case "__complete":
+		return e.complete(args[1:])
+	case "man":
+		return e.man(args[1:])
 	}
 	return usagef("unknown command %q", args[0])
 }
@@ -183,13 +237,13 @@ type netFlags struct {
 
 func (n *netFlags) register(fs *flag.FlagSet) {
 	n.fs = fs
-	fs.StringVar(&n.config, "config", "", "config file (default "+defaultConfigPath()+")")
-	fs.Var(&n.stun, "stun", "STUN server URL (repeatable; default "+netconfig.DefaultSTUN+")")
+	fs.StringVar(&n.config, "config", "", "config `file` (default "+defaultConfigPath()+")")
+	fs.Var(&n.stun, "stun", "STUN server `url` (repeatable; default "+netconfig.DefaultSTUN+")")
 	fs.BoolVar(&n.noSTUN, "no-stun", false, "use no STUN server (local network only, unless a TURN relay is set)")
-	fs.Var(&n.turn, "turn", "TURN relay URL such as turn:turn.example.com:3478 (repeatable)")
-	fs.StringVar(&n.turnUser, "turn-user", "", "username for --turn relays; the password comes from "+netconfig.EnvTURNPassword)
+	fs.Var(&n.turn, "turn", "TURN relay `url` such as turn:turn.example.com:3478 (repeatable)")
+	fs.StringVar(&n.turnUser, "turn-user", "", "`user` name for --turn relays; the password comes from "+netconfig.EnvTURNPassword)
 	fs.BoolVar(&n.relayOnly, "relay-only", false, "send everything through the TURN relay, never directly")
-	fs.StringVar(&n.server, "server", "", "pairing server address, for short codes instead of copy and paste (or "+netconfig.EnvServer+")")
+	fs.StringVar(&n.server, "server", "", "pairing server `address`, so codes work across networks (or "+netconfig.EnvServer+")")
 }
 
 // overrides returns only the flags that were actually given.
@@ -224,9 +278,13 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.quiet, "quiet", false, "print only errors")
 	fs.BoolVar(&c.quiet, "q", false, "shorthand for --quiet")
 	c.net.register(fs)
-	fs.BoolVar(&c.manual, "manual", false, "copy and paste connection details instead of using a short code")
 	fs.DurationVar(&c.connectTimeout, "connect-timeout", transfer.DefaultConnectTimeout, "how long to wait for the connection after the codes are exchanged")
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", transfer.DefaultIdleTimeout, "fail if no data moves for this long")
+}
+
+// registerManual adds --manual, for the commands that can copy and paste.
+func (c *common) registerManual(fs *flag.FlagSet) {
+	fs.BoolVar(&c.manual, "manual", false, "copy and paste connection details instead of using a short code")
 }
 
 func (c *common) mode(tty bool) ui.Mode {
@@ -250,7 +308,7 @@ func (e *env) loadNetwork(n *netFlags) (netconfig.Loaded, error) {
 	}
 	l, err := netconfig.Load(n.overrides(), getenv)
 	if errors.Is(err, netconfig.ErrInvalid) {
-		return l, usageError{err.Error()}
+		return l, inputf("%v", err)
 	}
 	if err != nil {
 		return l, err
@@ -284,7 +342,7 @@ func pairing(c *common, l netconfig.Loaded) (bool, error) {
 		return false, nil
 	}
 	if _, err := rendezvous.ServerURL(l.Server); err != nil {
-		return false, usageError{err.Error()}
+		return false, inputf("%v", err)
 	}
 	return true, nil
 }
@@ -340,32 +398,51 @@ func (c *common) checkTimeouts() error {
 	return nil
 }
 
-// showCode prints the pairing code: alone on stdout (or as a JSON event),
-// with instructions on stderr.
-func (e *env) showCode(c *common, rep ui.Reporter, code, server string) error {
+// showCode prints a pairing code for the other computer to use with 'beam
+// cmd CODE': instructions (and with qr, a QR code of the command) on stderr,
+// and the code alone on stdout for scripts, or as a JSON event. When stdout
+// is the same terminal, the bare code would only repeat the instructions.
+func (e *env) showCode(c *common, jsonCode func(string) error, cmd, code, server string, qr bool) error {
 	if c.json {
-		return rep.Signal("code", code)
+		return jsonCode(code)
 	}
 	if !c.quiet {
-		fmt.Fprintf(e.stderr, "On the other computer, run:\n\n    beam receive %s\n\n(%s; the code works once)\n", code, codeHint(server))
+		line := "beam " + cmd + " " + code
+		fmt.Fprintf(e.stderr, "On the other computer, run:\n\n    %s\n\n(%s; the code works once)\n", line, codeHint(server))
+		if qr {
+			if err := writeQR(e.stderr, line, e.tty); err != nil {
+				return err
+			}
+		}
+		if e.tty && e.stdoutTTY {
+			return nil // the instructions on the same screen show it
+		}
 	}
 	_, err := fmt.Fprintln(e.stdout, code)
 	return err
 }
 
 // server runs a pairing server until interrupted.
+type serverOpts struct {
+	listen, cert, key string
+	wait              time.Duration
+	quiet, trustProxy bool
+}
+
+func (o *serverOpts) register(fs *flag.FlagSet) {
+	fs.StringVar(&o.listen, "listen", ":8080", "`address` to listen on")
+	fs.StringVar(&o.cert, "tls-cert", "", "TLS certificate `file` (serve wss:// directly; or put a TLS proxy in front)")
+	fs.StringVar(&o.key, "tls-key", "", "TLS key `file`")
+	fs.DurationVar(&o.wait, "code-lifetime", 30*time.Minute, "how long a code waits for its receiver")
+	fs.BoolVar(&o.quiet, "quiet", false, "do not log pairings")
+	fs.BoolVar(&o.trustProxy, "trust-proxy", false, "rate-limit by the X-Forwarded-For address a reverse proxy adds (only behind one)")
+}
+
 func (e *env) server(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("server", flag.ContinueOnError)
-	fs.SetOutput(e.stderr)
-	listen := fs.String("listen", ":8080", "address to listen on")
-	cert := fs.String("tls-cert", "", "TLS certificate file (serve wss:// directly; or put a TLS proxy in front)")
-	key := fs.String("tls-key", "", "TLS key file")
-	wait := fs.Duration("code-lifetime", 30*time.Minute, "how long a code waits for its receiver")
-	quiet := fs.Bool("quiet", false, "do not log pairings")
-	trustProxy := fs.Bool("trust-proxy", false, "rate-limit by the X-Forwarded-For address a reverse proxy adds (only behind one)")
-	fs.Usage = func() {
-		printCommandUsage(fs, "server [flags]", "Run a pairing server, so senders can share short codes like 7-harbor-lantern.\nIt only relays encrypted connection details; files never pass through it.")
-	}
+	fs := e.newFlagSet("server")
+	var o serverOpts
+	o.register(fs)
+	listen, cert, key, wait, quiet, trustProxy := &o.listen, &o.cert, &o.key, &o.wait, &o.quiet, &o.trustProxy
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -433,13 +510,9 @@ func (e *env) server(ctx context.Context, args []string) error {
 
 // config prints the network settings send and receive would use.
 func (e *env) config(args []string) error {
-	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-	fs.SetOutput(e.stderr)
+	fs := e.newFlagSet("config")
 	var n netFlags
 	n.register(fs)
-	fs.Usage = func() {
-		printCommandUsage(fs, "config [flags]", "Show the network settings send and receive would use, combining flags, environment variables, and the config file.")
-	}
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -485,16 +558,26 @@ func (e *env) signaler(c *common, in *lineinput.Reader, rep ui.Reporter, peer st
 	return sig
 }
 
+type sendOpts struct {
+	c     common
+	lanes int
+	to    string
+	qr    bool
+}
+
+func (o *sendOpts) register(fs *flag.FlagSet) {
+	o.c.register(fs)
+	o.c.registerManual(fs)
+	fs.IntVar(&o.lanes, "parallel", transfer.DefaultLanes, fmt.Sprintf("use `n` parallel connections (1-%d)", protocol.MaxLanes))
+	fs.StringVar(&o.to, "to", "", "send to the saved device `name` (see 'beam pair'), with no code")
+	fs.BoolVar(&o.qr, "qr", false, "also show the receive command as a QR code")
+}
+
 func (e *env) send(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("send", flag.ContinueOnError)
-	fs.SetOutput(e.stderr)
-	var c common
-	c.register(fs)
-	lanes := fs.Int("parallel", transfer.DefaultLanes, fmt.Sprintf("parallel connections to use (1-%d)", protocol.MaxLanes))
-	to := fs.String("to", "", "send to a saved device (see 'beam pair'), with no code")
-	fs.Usage = func() {
-		printCommandUsage(fs, "send [flags] <file or folder>...", "Send files and folders. Prints a short code for the receiver: through the pairing server\nif one is set, otherwise on the local network. With --to, sends to a saved device;\nwith --manual, prints an offer to paste instead. Symbolic links and special files\ninside folders are skipped.")
-	}
+	fs := e.newFlagSet("send")
+	var o sendOpts
+	o.register(fs)
+	c, lanes, to := &o.c, &o.lanes, &o.to
 	paths, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -511,6 +594,9 @@ func (e *env) send(ctx context.Context, args []string) error {
 	if *to != "" && c.manual {
 		return usagef("send: --to and --manual do not go together")
 	}
+	if o.qr && (*to != "" || c.manual || c.json || c.quiet) {
+		return usagef("send: --qr draws the code for people, so it does not go with --to, --manual, --json, or --quiet")
+	}
 	var dev devices.Device
 	if *to != "" {
 		if dev, err = e.device(*to); err != nil {
@@ -519,7 +605,7 @@ func (e *env) send(ctx context.Context, args []string) error {
 	}
 	plan, err := transfer.PlanPaths(paths)
 	if err != nil {
-		return usagef("send: %v", err)
+		return inputf("send: %s", describePathError(err))
 	}
 	if len(plan.Skipped) > 0 && !c.quiet {
 		fmt.Fprintf(e.stderr, "Skipping %s:\n", ui.Plural(len(plan.Skipped), "item"))
@@ -536,7 +622,7 @@ func (e *env) send(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	usePairing, err := pairing(&c, l)
+	usePairing, err := pairing(c, l)
 	if err != nil {
 		return err
 	}
@@ -548,7 +634,7 @@ func (e *env) send(ctx context.Context, args []string) error {
 	var sig transfer.Signaler
 	switch {
 	case *to != "":
-		ch, err := e.meetTo(ctx, &c, server, dev)
+		ch, err := e.meetTo(ctx, c, server, dev)
 		if err != nil {
 			rep.Finish(transfer.Result{}, err)
 			return err
@@ -556,41 +642,54 @@ func (e *env) send(ctx context.Context, args []string) error {
 		defer ch.Close()
 		sig = ch
 	case c.manual:
-		sig = e.signaler(&c, lineinput.New(e.stdin), rep, "receiver")
+		sig = e.signaler(c, lineinput.New(e.stdin), rep, "receiver")
 	default:
-		host, err := e.openCode(ctx, &c, server)
+		host, err := e.openCode(ctx, c, server)
 		if err != nil {
 			rep.Finish(transfer.Result{}, err)
 			return err
 		}
 		defer host.Close()
-		if err := e.showCode(&c, rep, host.Code(), server); err != nil {
+		jsonCode := func(code string) error { return rep.Signal("code", code) }
+		if err := e.showCode(c, jsonCode, "receive", host.Code(), server, o.qr); err != nil {
 			rep.Finish(transfer.Result{}, err)
 			return err
 		}
 		sig = host.Host
 	}
-	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: e.options(&c, l, rep, sig), Lanes: *lanes})
+	sender := transfer.NewSender(plan, transfer.SenderOptions{Options: e.options(c, l, rep, sig), Lanes: *lanes})
 	res, err := sender.Run(ctx)
 	rep.Finish(res, err)
 	return err
 }
 
+type receiveOpts struct {
+	c                    common
+	out, from            string
+	yes, noResume, inbox bool
+	waitDevices          bool
+}
+
+func (o *receiveOpts) register(fs *flag.FlagSet) {
+	o.c.register(fs)
+	o.c.registerManual(fs)
+	fs.StringVar(&o.out, "out", ".", "`folder` to save files in")
+	fs.StringVar(&o.out, "o", ".", "shorthand for --out")
+	fs.BoolVar(&o.yes, "yes", false, "accept the transfer without asking")
+	fs.BoolVar(&o.yes, "y", false, "shorthand for --yes")
+	fs.BoolVar(&o.noResume, "no-resume", false, "start over instead of continuing an interrupted transfer, and keep nothing if this one fails")
+	fs.StringVar(&o.from, "from", "", "receive one transfer from the saved device `name` (see 'beam pair'), with no code")
+	fs.BoolVar(&o.inbox, "inbox", false, "keep receiving transfers from any saved device until interrupted")
+	// For the background inbox, which a service manager would otherwise
+	// restart over and over while no device is paired.
+	fs.BoolVar(&o.waitDevices, "wait-for-devices", false, "with --inbox, wait for a device to be paired rather than stop when there is none")
+}
+
 func (e *env) receive(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("receive", flag.ContinueOnError)
-	fs.SetOutput(e.stderr)
-	var c common
-	c.register(fs)
-	out := fs.String("out", ".", "directory to save files in")
-	fs.StringVar(out, "o", ".", "shorthand for --out")
-	yes := fs.Bool("yes", false, "accept the transfer without asking")
-	fs.BoolVar(yes, "y", false, "shorthand for --yes")
-	noResume := fs.Bool("no-resume", false, "start over instead of continuing an interrupted transfer, and keep nothing if this one fails")
-	from := fs.String("from", "", "receive one transfer from a saved device (see 'beam pair'), with no code")
-	inbox := fs.Bool("inbox", false, "keep receiving transfers from any saved device until interrupted")
-	fs.Usage = func() {
-		printCommandUsage(fs, "receive [flags] [code]", "Receive files. With a code from the sender, finds it through the pairing server if one\nis set, otherwise on the local network. With --from or --inbox, waits for saved devices.\nWithout any of these, reads the sender's pasted offer and prints a reply to paste back.\nAsks before saving anything.")
-	}
+	fs := e.newFlagSet("receive")
+	var o receiveOpts
+	o.register(fs)
+	c := &o.c
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -601,26 +700,26 @@ func (e *env) receive(ctx context.Context, args []string) error {
 	code := ""
 	if len(rest) == 1 {
 		if code, _, err = rendezvous.ParseCode(rest[0]); err != nil {
-			return usagef("receive: %v", err)
+			return inputf("receive: %v", err)
 		}
 	}
-	if *out == "" {
+	if o.out == "" {
 		return usagef("receive: --out cannot be empty")
 	}
 	if err := c.checkTimeouts(); err != nil {
 		return err
 	}
-	if info, err := os.Stat(*out); err == nil && !info.IsDir() {
-		return usagef("receive: %s is not a directory", *out)
+	if info, err := os.Stat(o.out); err == nil && !info.IsDir() {
+		return inputf("receive: %s is not a folder", o.out)
 	}
 
 	l, err := e.loadNetwork(&c.net)
 	if err != nil {
 		return err
 	}
-	saved := *from != "" || *inbox
+	saved := o.from != "" || o.inbox
 	switch {
-	case *from != "" && *inbox:
+	case o.from != "" && o.inbox:
 		return usagef("receive: --from and --inbox do not go together")
 	case saved && code != "":
 		return usagef("receive: a code is not needed with --from or --inbox")
@@ -628,43 +727,55 @@ func (e *env) receive(ctx context.Context, args []string) error {
 		return usagef("receive: --manual does not go with --from or --inbox")
 	case code != "" && c.manual:
 		return usagef("receive: --manual does not take a code")
+	case o.waitDevices && !o.inbox:
+		return usagef("receive: --wait-for-devices goes with --inbox")
 	}
 	var devs []devices.Device
-	if *from != "" {
-		d, err := e.device(*from)
+	if o.from != "" {
+		d, err := e.device(o.from)
 		if err != nil {
 			return err
 		}
 		devs = []devices.Device{d}
-	} else if *inbox {
+	} else if o.inbox {
 		s, err := e.loadDevices()
 		if err != nil {
 			return err
 		}
-		if devs = s.List(); len(devs) == 0 {
-			return usagef("receive: no saved devices; pair one with 'beam pair'")
+		if devs = s.List(); len(devs) == 0 && !o.waitDevices {
+			return inputf("receive: no saved devices; pair one with 'beam pair'")
+		}
+	}
+
+	in := lineinput.New(e.stdin)
+	pasted := ""
+	if code == "" && !saved && !c.manual {
+		if code, pasted, err = e.askCode(ctx, c, in); err != nil {
+			return err
+		}
+		if pasted != "" {
+			c.manual = true // they pasted a copy-and-paste offer instead
 		}
 	}
 	server := ""
 	if code != "" || saved {
-		// Paste mode never uses the server, so only check it when needed.
-		if usePairing, err := pairing(&c, l); err != nil {
+		// Copy and paste never uses the server, so only check it when needed.
+		if usePairing, err := pairing(c, l); err != nil {
 			return err
 		} else if usePairing {
 			server = l.Server
 		}
 	}
 
-	in := lineinput.New(e.stdin)
-	r := receiveRun{e: e, c: &c, l: l, in: in, out: *out, yes: *yes, noResume: *noResume}
+	r := receiveRun{e: e, c: c, l: l, in: in, out: o.out, yes: o.yes, noResume: o.noResume, waitDevices: o.waitDevices}
 	if saved {
-		return r.fromDevices(ctx, server, devs, *inbox)
+		return r.fromDevices(ctx, server, devs, o.inbox)
 	}
 	rep := ui.New(c.mode(e.tty), e.stdout, e.stderr, false)
 	var sig transfer.Signaler
 	if code != "" {
 		rep.Status("Pairing with the sender")
-		ch, err := e.joinCode(ctx, &c, server, code)
+		ch, err := e.joinCode(ctx, c, server, code)
 		if err != nil {
 			rep.Finish(transfer.Result{}, err)
 			return err
@@ -672,9 +783,56 @@ func (e *env) receive(ctx context.Context, args []string) error {
 		defer ch.Close()
 		sig = ch
 	} else {
-		sig = e.signaler(&c, in, rep, "sender")
+		m := e.signaler(c, in, rep, "sender")
+		m.Pending = pasted
+		sig = m
 	}
 	return r.run(ctx, rep, sig, code != "", "")
+}
+
+// askCode asks for the sender's code until a valid one is typed. A pasted
+// copy-and-paste offer is returned as pasted instead, to be used as such.
+func (e *env) askCode(ctx context.Context, c *common, in *lineinput.Reader) (code, pasted string, err error) {
+	// The prompt is skipped in quiet and JSON modes, but a mistake is
+	// always explained.
+	prompt := e.stderr
+	if c.json || c.quiet {
+		prompt = io.Discard
+	}
+	fmt.Fprint(prompt, "Code from the sender: ")
+	for {
+		line, err := in.ReadLine(ctx)
+		if errors.Is(err, io.EOF) {
+			fmt.Fprintln(prompt)
+			return "", "", inputf("receive: no code given (run 'beam receive CODE', or --manual to copy and paste)")
+		}
+		if err != nil {
+			return "", "", err
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			fmt.Fprint(prompt, "Code from the sender: ")
+			continue
+		}
+		var desc webrtc.SessionDescription
+		if manual.Decode(line, &desc) == nil && desc.Type == webrtc.SDPTypeOffer {
+			return "", line, nil
+		}
+		// A pasted command line ("beam receive --server x CODE") ends with
+		// the code.
+		if fields := strings.Fields(line); len(fields) > 1 && fields[0] == "beam" {
+			line = fields[len(fields)-1]
+		}
+		code, _, err = rendezvous.ParseCode(line)
+		if err == nil {
+			return code, "", nil
+		}
+		if prompt == io.Discard {
+			fmt.Fprintln(e.stderr, protocol.SanitizeText(err.Error()))
+		} else {
+			fmt.Fprintf(e.stderr, "%s. Try again: ", protocol.SanitizeText(err.Error()))
+		}
+	}
 }
 
 // receiveRun is one beam receive: what to run each transfer with.
@@ -686,6 +844,8 @@ type receiveRun struct {
 	out      string
 	yes      bool
 	noResume bool
+	// waitDevices keeps an inbox waiting while no device is paired.
+	waitDevices bool
 }
 
 // run receives one transfer over sig. direct means the reply reaches the
@@ -718,17 +878,34 @@ func (r *receiveRun) fromDevices(ctx context.Context, server string, devs []devi
 	e, c := r.e, r.c
 	// After a failure to wait (say, no network yet), an inbox retries quietly,
 	// less and less often, until it works again.
-	retry, failing := 5*time.Second, false
+	retry, failing, idle := 5*time.Second, false, false
 	for first := true; ; first = false {
 		if inbox && !first {
 			// Pick up devices paired or removed while the inbox runs; on a
-			// read error, keep the list we have.
-			if s, err := e.loadDevices(); err == nil {
-				if devs = s.List(); len(devs) == 0 {
-					return usagef("receive: no saved devices left")
+			// read error, keep the list we have. Any warning about the file
+			// was shown at the start, so do not repeat it every round.
+			if dir, err := e.devicesDir(); err == nil {
+				if s, err := devices.Load(dir); err == nil {
+					devs = s.List()
 				}
 			}
 		}
+		if len(devs) == 0 {
+			if !r.waitDevices {
+				return inputf("receive: no saved devices left")
+			}
+			if !idle && !c.quiet && !c.json {
+				fmt.Fprintln(e.stderr, "No paired devices; waiting for one ('beam pair').")
+			}
+			idle = true
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(devicePoll):
+			}
+			continue
+		}
+		idle = false
 		if !c.quiet && !c.json && !failing {
 			if inbox {
 				fmt.Fprintf(e.stderr, "Waiting for transfers from %s (Ctrl-C to stop).\n", deviceNames(devs))
@@ -765,6 +942,9 @@ func (r *receiveRun) fromDevices(ctx context.Context, server string, devs []devi
 		}
 	}
 }
+
+// devicePoll is how often an inbox with no paired devices looks again.
+const devicePoll = 30 * time.Second
 
 // maxListed bounds how many manifest entries the consent prompt lists.
 const maxListed = 10
@@ -809,6 +989,9 @@ func askConsent(ctx context.Context, w io.Writer, in *lineinput.Reader, m protoc
 	}
 }
 
+// shortFlag matches a one-letter flag written with two dashes.
+var shortFlag = regexp.MustCompile(`--([A-Za-z])\b`)
+
 // parseInterspersed parses flags that may appear before, between, or after
 // positional arguments. Everything after "--" is positional.
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -818,7 +1001,16 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, err
 			}
-			return nil, usageError{err.Error()}
+			// The flag package writes flags with one dash; help uses two
+			// for long flags.
+			msg := strings.NewReplacer(
+				"flag provided but not defined: -", "unknown flag --",
+				"flag needs an argument: -", "flag needs a value: --",
+				" for flag -", " for flag --",
+				" for -", " for --",
+			).Replace(err.Error())
+			msg = shortFlag.ReplaceAllString(msg, "-$1")
+			return nil, usagef("%s: %s", fs.Name(), msg)
 		}
 		rest := fs.Args()
 		// Parse consumes a "--" terminator; everything after it is positional.
@@ -834,40 +1026,18 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `beam sends files directly between two computers.
-
-Usage:
-  beam send [flags] <path>...    send files and folders
-  beam receive [flags] [code]    receive files into the current directory
-  beam pair [code]               pair with another computer once
-  beam devices                   list, remove, or rename paired computers
-  beam server [flags]            run a pairing server for short codes
-  beam config                    show the network settings in use
-  beam version                   print the version
-  beam help                      show this help
-
-The sender prints a short code such as 7-harbor-lantern and the receiver runs
-'beam receive 7-harbor-lantern'. Codes work on the same network as they are,
-and anywhere with a pairing server (--server, BEAM_SERVER, or the config file).
-With --manual, the sender prints an offer to paste into the receiver, which
-prints a reply to paste back. Paired computers need no code at all:
-'beam send --to laptop <path>' and 'beam receive --inbox' on the laptop.
-Files move peer-to-peer, encrypted, and are checked with SHA-256 before they
-are saved. Existing files are never overwritten.
-
-Networks: Beam asks a public STUN server for each side's address. If the
-machines cannot reach each other directly, give either side a TURN relay:
---turn and --turn-user, with the password in BEAM_TURN_PASSWORD, or the config
-file that 'beam config' shows. Flags beat environment variables, which beat
-the config file.
-
-Run 'beam send -h' or 'beam receive -h' for flags.
-`)
-}
-
-func printCommandUsage(fs *flag.FlagSet, usage, desc string) {
-	w := fs.Output()
-	fmt.Fprintf(w, "Usage: beam %s\n\n%s\n\nFlags:\n", usage, desc)
-	fs.PrintDefaults()
+// describePathError turns a failure to read a file given on the command line
+// into a plain sentence: "photos/a.jpg: no such file or folder".
+func describePathError(err error) string {
+	var pe *fs.PathError
+	if !errors.As(err, &pe) {
+		return err.Error()
+	}
+	switch {
+	case errors.Is(pe.Err, fs.ErrNotExist):
+		return pe.Path + ": no such file or folder"
+	case errors.Is(pe.Err, fs.ErrPermission):
+		return pe.Path + ": permission denied"
+	}
+	return pe.Path + ": " + pe.Err.Error()
 }

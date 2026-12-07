@@ -102,6 +102,9 @@ type Signaler struct {
 	// Emit, if set, replaces writing the encoded line to Out (for example to
 	// wrap it in a JSON event).
 	Emit func(encoded string) error
+	// Pending, if set, is a line the user already pasted elsewhere (say, at
+	// a prompt for a code); the first Receive uses it before reading Input.
+	Pending string
 }
 
 // Send prints the local description for the user to pass to the peer.
@@ -127,9 +130,15 @@ func (s *Signaler) Receive(ctx context.Context) (webrtc.SessionDescription, erro
 	if s.Peer == "sender" {
 		want = webrtc.SDPTypeOffer
 	}
-	fmt.Fprintf(s.Prompt, "Paste the %s's %s, then press Enter:\n", s.Peer, noun(want))
+	if s.Pending == "" {
+		fmt.Fprintf(s.Prompt, "Paste the %s's %s, then press Enter:\n", s.Peer, noun(want))
+	}
 	for {
-		line, err := s.Input.ReadLine(ctx)
+		line, err := s.Pending, error(nil)
+		s.Pending = ""
+		if line == "" {
+			line, err = s.Input.ReadLine(ctx)
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return webrtc.SessionDescription{}, fmt.Errorf("input closed before the %s's %s was pasted", s.Peer, noun(want))
