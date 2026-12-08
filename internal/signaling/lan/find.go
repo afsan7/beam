@@ -35,6 +35,7 @@ func FindCode(ctx context.Context, nameplate int, opts Options) (netip.AddrPort,
 		return netip.AddrPort{}, err
 	}
 	defer l.close()
+	defer ask(ctx, opts)()
 
 	var (
 		found netip.AddrPort
@@ -48,7 +49,7 @@ func FindCode(ctx context.Context, nameplate int, opts Options) (netip.AddrPort,
 			}
 			return netip.AddrPort{}, err
 		}
-		if p.Code != nameplate {
+		if p.Query || p.Code != nameplate {
 			continue
 		}
 		switch {
@@ -75,6 +76,7 @@ func FindMailbox(ctx context.Context, key []byte, opts Options) (netip.AddrPort,
 		return netip.AddrPort{}, err
 	}
 	defer l.close()
+	defer ask(ctx, opts)()
 	for {
 		p, addr, err := l.next(ctx)
 		if err != nil {
@@ -84,6 +86,42 @@ func FindMailbox(ctx context.Context, key []byte, opts Options) (netip.AddrPort,
 			return addr, nil
 		}
 	}
+}
+
+// askAt is when a finder sends its queries, after it starts listening: at
+// once, and again in case the first was lost.
+var askAt = []time.Duration{0, 500 * time.Millisecond, 2 * time.Second}
+
+// ask sends queries in the background, so announcers repeat themselves at
+// once instead of at their next scheduled round. The returned function
+// stops it. Failures are ignored: scheduled rounds still arrive.
+func ask(ctx context.Context, opts Options) (stop func()) {
+	qport, err := opts.queryPort()
+	if err != nil {
+		return func() {}
+	}
+	s, err := newSender(opts.Loopback, qport)
+	if err != nil {
+		return func() {}
+	}
+	actx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer s.conn.Close()
+		start := time.Now()
+		for _, at := range askAt {
+			t := time.NewTimer(time.Until(start.Add(at)))
+			select {
+			case <-actx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			_, _ = s.send(encodeQuery)
+		}
+	}()
+	return func() { cancel(); <-done }
 }
 
 // listener receives announcements.
@@ -101,6 +139,16 @@ type listener struct {
 // address-reuse options each platform needs, so several finders on one
 // machine can listen at once.
 func listen(ctx context.Context, opts Options) (*listener, error) {
+	return listenOn(ctx, opts, false)
+}
+
+// listenShared is listen for a socket that must leave the port to others:
+// outside loopback mode it fails rather than bind the port exclusively.
+func listenShared(ctx context.Context, opts Options) (*listener, error) {
+	return listenOn(ctx, opts, true)
+}
+
+func listenOn(ctx context.Context, opts Options, shared bool) (*listener, error) {
 	port, err := opts.port()
 	if err != nil {
 		return nil, err
@@ -126,7 +174,7 @@ func listen(ctx context.Context, opts Options) (*listener, error) {
 			// No interface could join yet: listen anyway, for broadcasts and
 			// for interfaces that come up later.
 			l.conn, err = net.ListenMulticastUDP("udp4", nil, gaddr)
-			if err != nil {
+			if err != nil && !shared {
 				l.conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: port})
 			}
 		}

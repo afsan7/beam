@@ -111,10 +111,32 @@ type Options struct {
 	// 127.0.0.1:Port and finders listen on 127.0.0.1:Port. Only one finder
 	// per port can listen in this mode.
 	Loopback bool
+	// QueryPort is where finders send queries and announcers answer them.
+	// 0 means Port, except in loopback mode, where only one socket may own
+	// a port: there 0 turns queries off, and a test gives a free port.
+	QueryPort int
+}
+
+// queryPort is where queries go (see QueryPort); it fails if queries are
+// off.
+func (o Options) queryPort() (int, error) {
+	switch {
+	case o.QueryPort < 0 || o.QueryPort > 65535:
+		return 0, fmt.Errorf("lan: invalid query port %d", o.QueryPort)
+	case o.Loopback && o.QueryPort != 0 && o.QueryPort == o.Port:
+		return 0, errors.New("lan: in loopback mode the query port must differ from the discovery port")
+	case o.QueryPort != 0:
+		return o.QueryPort, nil
+	case o.Loopback:
+		return 0, errors.New("lan: queries are off in loopback mode without a query port")
+	}
+	return o.port()
 }
 
 func (o Options) port() (int, error) {
 	switch {
+	case o.QueryPort < 0 || o.QueryPort > 65535:
+		return 0, fmt.Errorf("lan: invalid query port %d", o.QueryPort)
 	case o.Port == 0:
 		return DefaultPort, nil
 	case o.Port < 0 || o.Port > 65535:

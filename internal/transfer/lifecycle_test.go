@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,4 +256,60 @@ func TestExtraConnectionsCarryData(t *testing.T) {
 	if n := snd.extrasUsed.Load(); n == 0 {
 		t.Fatal("no extra connection carried data")
 	}
+}
+
+// TestFinishesPromptly checks that a small transfer does not end with a wait
+// for SCTP's delayed acknowledgement (about 200ms) of the last control
+// messages: the receiver closes as soon as it has the sender's done.
+func TestFinishesPromptly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing test")
+	}
+	plan, err := PlanPaths(writeFiles(t, t.TempDir(), map[string][]byte{"a": randomBytes(4096, 1)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Time only the ending: from the sender hearing the last ack to both
+	// sides returning, so slow connection setup (say, under the race
+	// detector) does not count.
+	var tails []time.Duration
+	for range 7 {
+		acked := &ackClock{}
+		res := runPair(t, plan, t.TempDir(), pairConfig{senderRep: acked})
+		if res.sendErr != nil || res.recvErr != nil {
+			t.Fatalf("sender: %v, receiver: %v", res.sendErr, res.recvErr)
+		}
+		tails = append(tails, time.Since(acked.at()))
+	}
+	// Before the fix about two runs in three ended some 200ms after the last
+	// ack, against a few ms after; one slow run is allowed for a busy
+	// machine.
+	slow := 0
+	for _, d := range tails {
+		if d > 150*time.Millisecond {
+			slow++
+		}
+	}
+	if slow > 1 {
+		t.Errorf("%d of %d transfers took over 150ms to end after the last ack: %v", slow, len(tails), tails)
+	}
+}
+
+// ackClock is a Reporter that notes when the last file was confirmed.
+type ackClock struct {
+	nopReporter
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (c *ackClock) FileDone(protocol.Entry, string) {
+	c.mu.Lock()
+	c.last = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *ackClock) at() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last
 }

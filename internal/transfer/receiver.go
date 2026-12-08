@@ -423,6 +423,7 @@ func (r *receiverRun) drive() error {
 				}
 			case m.T == protocol.TypeDone && r.complete.Load():
 				// The last file was confirmed while this loop was waiting.
+				r.settled.Store(true)
 				r.finish(nil)
 				return nil
 			default:
@@ -532,6 +533,8 @@ func (r *receiverRun) awaitDone() error {
 		case m := <-r.messages:
 			switch m.T {
 			case protocol.TypeDone:
+				// The sender saw every ack: nothing here needs flushing.
+				r.settled.Store(true)
 				r.finish(nil)
 				return nil
 			case protocol.TypePeerOffer, protocol.TypePeerCandidates:

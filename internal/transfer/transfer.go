@@ -82,6 +82,7 @@ const (
 	gatherTimeout         = 10 * time.Second
 	flushTimeout          = 2 * time.Second
 	doneGrace             = 10 * time.Second
+	doneFlush             = 300 * time.Millisecond
 	keepaliveInterval     = 2 * time.Second
 	// handlerWait bounds how long a finished receiver waits for a lane that
 	// is still saving a file.
@@ -177,6 +178,10 @@ type session struct {
 	// complete is set once every file is confirmed, so a peer that closes
 	// right after the final acknowledgment is not treated as a failure.
 	complete atomic.Bool
+	// settled is set when the peer has shown it received everything this
+	// side sent (the receiver got done, which follows every ack), so close
+	// need not wait for control messages to be acknowledged.
+	settled atomic.Bool
 }
 
 func newSession(parent context.Context, opts Options) (*session, error) {
@@ -593,7 +598,18 @@ func (s *session) close() {
 		!errors.Is(err, ErrPeerClosed) && !errors.Is(err, ErrConnectionFailed) {
 		_ = s.sendControl(protocol.Message{T: protocol.TypeError, Reason: publicReason(err)})
 	}
-	s.flushControl()
+	// Waiting for the peer to acknowledge the last control messages can take
+	// SCTP's 200ms delayed-ack timer. Skip it once nothing is left to
+	// deliver; closing right away also ends the sender's own wait at once.
+	switch {
+	case err != nil:
+		s.flushControl(flushTimeout) // let the reason arrive
+	case !s.settled.Load():
+		// The sender's done: the receiver closes on it, which ends this at
+		// once, and a delayed ack takes at most 200ms. If the receiver's
+		// close is lost, do not wait the full flushTimeout.
+		s.flushControl(doneFlush)
+	}
 	s.mu.Lock()
 	s.peersClosed = true
 	peers := append([]*peer(nil), s.peers...)
@@ -606,14 +622,14 @@ func (s *session) close() {
 // flushControl waits briefly for queued control messages to be delivered. It
 // stops early once the peer has closed the channel, since pion only counts
 // data as delivered when the peer acknowledges it.
-func (s *session) flushControl() {
+func (s *session) flushControl(timeout time.Duration) {
 	s.mu.Lock()
 	dc := s.control
 	s.mu.Unlock()
 	if dc == nil {
 		return
 	}
-	deadline := time.Now().Add(flushTimeout)
+	deadline := time.Now().Add(timeout)
 	for dc.BufferedAmount() > 0 && dc.ReadyState() == webrtc.DataChannelStateOpen && time.Now().Before(deadline) {
 		if state := s.pc.ConnectionState(); state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			return

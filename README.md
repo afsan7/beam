@@ -80,7 +80,8 @@ beam receive 42-harbor-lantern        # on the other computer
 
 While it waits, `beam send` runs a small pairing server of its own and
 announces the code's number (never its words) on the local network. The
-receiver finds it, and the two then proceed exactly as with a pairing server.
+receiver asks for it as it starts listening, so it is found within a moment,
+and the two then proceed exactly as with a pairing server.
 Other computers on the network can only join that code, not use the server
 for anything else. Networks that keep devices apart (some guest or hotel
 Wi-Fi) block this; use a pairing server or copy and paste there. A firewall

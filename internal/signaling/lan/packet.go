@@ -14,6 +14,11 @@ import (
 //
 //	{"beam":1,"port":51234,"code":42,"id":"<8 bytes>"}
 //	{"beam":1,"port":51234,"nonce":"<16 bytes>","tags":["<16 bytes>",...]}
+//	{"beam":1,"query":true}
+//
+// A finder sends a query when it starts listening, and announcers answer it
+// with an extra round of announcements at once, so the finder need not wait
+// for the next scheduled one. A query says nothing about what is wanted.
 //
 // id is random per Announce call. It lets FindCode tell one multi-homed
 // announcer (the same packet arriving from several of its addresses) from
@@ -37,6 +42,13 @@ type packet struct {
 	ID    []byte   `json:"id,omitempty"`
 	Nonce []byte   `json:"nonce,omitempty"`
 	Tags  [][]byte `json:"tags,omitempty"`
+	Query bool     `json:"query,omitempty"`
+}
+
+// encodeQuery builds a query.
+func encodeQuery() []byte {
+	b, _ := json.Marshal(packet{Beam: version, Query: true}) // cannot fail
+	return b
 }
 
 // tag is the first tagSize bytes of HMAC-SHA256(key, tagLabel || nonce).
@@ -82,7 +94,16 @@ func parse(b []byte) (packet, bool) {
 	if dec.Decode(new(json.RawMessage)) != io.EOF {
 		return packet{}, false
 	}
-	if p.Beam != version || p.Port < 1 || p.Port > 65535 {
+	if p.Beam != version {
+		return packet{}, false
+	}
+	if p.Query {
+		if p.Port != 0 || p.Code != 0 || p.ID != nil || p.Nonce != nil || p.Tags != nil {
+			return packet{}, false
+		}
+		return p, true
+	}
+	if p.Port < 1 || p.Port > 65535 {
 		return packet{}, false
 	}
 	if p.Code != 0 {

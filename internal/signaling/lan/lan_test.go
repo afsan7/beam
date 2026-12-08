@@ -32,7 +32,11 @@ func freePort(t *testing.T) int {
 }
 
 func loopback(t *testing.T) Options {
-	return Options{Loopback: true, Port: freePort(t), Interval: 20 * time.Millisecond}
+	o := Options{Loopback: true, Port: freePort(t), Interval: 20 * time.Millisecond}
+	for o.QueryPort == 0 || o.QueryPort == o.Port {
+		o.QueryPort = freePort(t)
+	}
+	return o
 }
 
 // announce runs Announce until the test ends and checks it stopped cleanly.
@@ -554,4 +558,115 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("re-encoded %q does not parse", again)
 		}
 	})
+}
+
+// TestQueriesAnswered checks that a finder does not wait for the next
+// scheduled announcement: its query makes the announcer repeat at once.
+func TestQueriesAnswered(t *testing.T) {
+	for _, mailbox := range []bool{false, true} {
+		opts := loopback(t)
+		opts.Interval = time.Hour // only the first round, and answers to queries
+		a := Announcement{Port: 51234, Nameplate: 42}
+		if mailbox {
+			a = Announcement{Port: 51234, Keys: [][]byte{key(1)}}
+		}
+		announce(t, a, opts)
+		time.Sleep(50 * time.Millisecond) // the first round has gone unheard
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		start := time.Now()
+		var err error
+		if mailbox {
+			_, err = FindMailbox(ctx, key(1), opts)
+		} else {
+			_, err = FindCode(ctx, 42, opts)
+		}
+		cancel()
+		if err != nil {
+			t.Fatalf("mailbox %v: %v", mailbox, err)
+		}
+		// The first query arrives within queryGap of the first round, so it
+		// is answered when the gap ends, not left to the finder's retry at
+		// 500ms. A code also waits out the ambiguity window.
+		limit := queryGap + 250*time.Millisecond
+		if !mailbox {
+			limit += ambiguityWindow
+		}
+		if took := time.Since(start); took > limit {
+			t.Errorf("mailbox %v: found after %v, want under %v", mailbox, took, limit)
+		}
+	}
+}
+
+// TestQueriesRateLimited checks that a flood of queries gets at most one
+// extra round of announcements per queryGap.
+func TestQueriesRateLimited(t *testing.T) {
+	opts := loopback(t)
+	opts.Interval = time.Hour
+	l, err := listen(context.Background(), opts) // count what is announced
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.close()
+	announce(t, Announcement{Port: 51234, Nameplate: 42}, opts)
+
+	qport, _ := opts.queryPort()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	sprayed := make(chan struct{})
+	go func() {
+		defer close(sprayed)
+		spray(ctx, t, Options{Loopback: true, Port: qport}, [][]byte{encodeQuery()})
+	}()
+	defer func() { <-sprayed }()
+	rounds := 0
+	for {
+		rctx, rcancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		_ = l.conn.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+		p, _, err := l.next(rctx)
+		rcancel()
+		if err != nil {
+			break
+		}
+		if p.Code == 42 {
+			rounds++
+		}
+	}
+	// The first round, then at most one answer per queryGap (200ms) of the
+	// 500ms flood.
+	if rounds < 2 || rounds > 5 {
+		t.Errorf("%d rounds announced during a 500ms query flood", rounds)
+	}
+}
+
+func TestParseQueries(t *testing.T) {
+	if p, ok := parse(encodeQuery()); !ok || !p.Query {
+		t.Fatalf("parse rejected a query: %s", encodeQuery())
+	}
+	for _, s := range []string{
+		`{"beam":1,"query":true,"port":80}`,
+		`{"beam":1,"query":true,"code":42}`,
+		`{"beam":2,"query":true}`,
+		`{"beam":1,"query":true,"tags":[]}`,
+	} {
+		if _, ok := parse([]byte(s)); ok {
+			t.Errorf("parse(%s) accepted a malformed query", s)
+		}
+	}
+}
+
+func TestQueryPortChecks(t *testing.T) {
+	ctx := context.Background()
+	if _, err := FindCode(ctx, 1, Options{Loopback: true, Port: 1234, QueryPort: 70000}); err == nil {
+		t.Error("an out-of-range query port was accepted")
+	}
+	if _, err := (Options{Loopback: true, Port: 1234, QueryPort: 1234}).queryPort(); err == nil {
+		t.Error("a loopback query port equal to the discovery port was accepted")
+	}
+	if _, err := (Options{Loopback: true, Port: 1234}).queryPort(); err == nil {
+		t.Error("loopback mode without a query port should have queries off")
+	}
+	if p, err := (Options{}).queryPort(); err != nil || p != DefaultPort {
+		t.Errorf("default query port = %d, %v", p, err)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"golang.org/x/net/ipv4"
@@ -87,24 +88,82 @@ func Start(ctx context.Context, a Announcement, opts Options) (*Announcer, error
 		s.conn.Close()
 		return nil, fmt.Errorf("lan: could not announce on the local network: %w", err)
 	}
+	// Answer queries with an extra round. If the query port cannot be
+	// opened (in loopback mode only one announcer may own it), finders
+	// still hear the scheduled rounds.
+	queries := make(chan struct{}, 1)
+	qctx, stopQueries := context.WithCancel(ctx)
+	var qwg sync.WaitGroup
+	if qport, err := opts.queryPort(); err == nil {
+		qopts := opts
+		qopts.Port = qport
+		// Never take the port for ourselves: finders on this machine need it.
+		if ql, err := listenShared(qctx, qopts); err == nil {
+			qwg.Go(func() {
+				defer ql.close()
+				for {
+					p, _, err := ql.next(qctx)
+					if err != nil {
+						return
+					}
+					if p.Query {
+						select {
+						case queries <- struct{}{}:
+						default:
+						}
+					}
+				}
+			})
+		}
+	}
 	an := &Announcer{done: make(chan struct{})}
 	go func() {
 		defer close(an.done)
 		defer s.conn.Close()
+		defer qwg.Wait()
+		defer stopQueries()
+		last := time.Now()
+		t := time.NewTimer(opts.delay(0))
+		defer t.Stop()
+		// A query that comes too soon after a round is answered once the
+		// gap has passed, by answer.
+		answer := time.NewTimer(time.Hour)
+		answer.Stop()
+		defer answer.Stop()
+		pending := false
 		for {
-			t := time.NewTimer(opts.delay(time.Since(start)))
 			select {
 			case <-ctx.Done():
-				t.Stop()
 				an.err = ctx.Err()
 				return
 			case <-t.C:
+			case <-queries:
+				// At most one round per queryGap answers queries, so they
+				// cannot make an announcer flood the network.
+				if wait := queryGap - time.Since(last); wait > 0 {
+					if !pending {
+						pending = true
+						answer.Reset(wait)
+					}
+					continue
+				}
+			case <-answer.C:
 			}
+			pending = false
+			answer.Stop()
 			_, _ = s.send(encode) // later rounds skip what fails
+			last = time.Now()
+			// Whatever sent this round, the next scheduled one counts from
+			// it, so two rounds never go out back to back.
+			t.Reset(opts.delay(time.Since(start)))
 		}
 	}()
 	return an, nil
 }
+
+// queryGap is the least time between a round and one sent in answer to a
+// query.
+const queryGap = 200 * time.Millisecond
 
 // sender owns the socket announcements leave from.
 type sender struct {
